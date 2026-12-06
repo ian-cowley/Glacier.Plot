@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Plot` are documented here.
 
+## v1.2.4
+
+- Aligned `Glacier.Tensor` (`1.2.0`) package dependency.
+
 ## v1.2.3
 
 - Aligned `Glacier.Gpu` (`1.3.0`), `Glacier.Polaris` (`1.2.7`), and `Glacier.Tensor` (`1.1.4`) package dependencies.
