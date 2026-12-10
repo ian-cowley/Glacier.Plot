@@ -2,13 +2,13 @@
 
 # Glacier.Plot
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-purple.svg)](https://dotnet.microsoft.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
+[![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)](https://dotnet.microsoft.com/)
 [![Native AOT](https://img.shields.io/badge/Native%20AOT-Ready-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
 [![NuGet](https://img.shields.io/nuget/v/Glacier.Plot.svg)](https://www.nuget.org/packages/Glacier.Plot/)
-[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-66fcf1.svg)](https://glaciersoftware.dev/)
+[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
-`Glacier.Plot` is a 2D scientific and statistical plotting library for .NET 10. It renders static PNG/SVG charts and live streaming series directly on top of `Glacier.Graphics`, reading unmanaged spans from `Glacier.Polaris` and `Glacier.Tensor` with SIMD and NVIDIA CUDA decimation.
+`Glacier.Plot` is a 2D scientific and statistical plotting library for .NET 10+. It renders static PNG/SVG charts and live streaming series directly on top of `Glacier.Graphics`, reading unmanaged spans from `Glacier.Polaris` and `Glacier.Tensor` with SIMD and NVIDIA CUDA decimation.
 
 It is built for telemetry dashboards, engineering tools, and notebooks that need fast downsampling of multi-million-point time series, statistical distribution plots, and clean vector/raster exports without native C++ plotting dependencies.
 
