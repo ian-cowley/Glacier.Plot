@@ -7,10 +7,13 @@
 [![Native AOT](https://img.shields.io/badge/Native%20AOT-Ready-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
 [![NuGet](https://img.shields.io/nuget/v/Glacier.Plot.svg)](https://www.nuget.org/packages/Glacier.Plot/)
 [![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
+[![Glacier Ecosystem](https://img.shields.io/badge/Glacier-Ecosystem-0891b2.svg)](https://github.com/ian-cowley/Glacier.Ecosystem)
 
-`Glacier.Plot` is a 2D scientific and statistical plotting library for .NET 10+. It renders static PNG/SVG charts and live streaming series directly on top of `Glacier.Graphics`, reading unmanaged spans from `Glacier.Polaris` and `Glacier.Tensor` with SIMD and NVIDIA CUDA decimation.
+If you plot telemetry, training curves, or multi-million-row sensor streams in .NET, `Glacier.Plot` renders publication-ready PNG and SVG charts directly on top of `Glacier.Graphics` without calling into Python or native C++ plotting libraries.
 
-It is built for telemetry dashboards, engineering tools, and notebooks that need fast downsampling of multi-million-point time series, statistical distribution plots, and clean vector/raster exports without native C++ plotting dependencies.
+Under the hood, `Figure` and `Chart` read contiguous spans straight from `Glacier.Polaris` columns and `Glacier.Tensor` buffers, downsample oversized series with AVX-512/AVX2 LTTB and Min-Max kernels or NVIDIA CUDA PTX streams, and feed lock-free ring buffers into live desktop or notebook views.
+
+![Glacier.Plot Overview](assets/overview.jpg)
 
 | 10M-Point Signal (LTTB Decimated) | Glacier.Polaris Multi-Series Chart |
 | :---: | :---: |
@@ -20,13 +23,11 @@ It is built for telemetry dashboards, engineering tools, and notebooks that need
 | :---: | :---: |
 | ![Tensor Colormap Heatmap](docs/images/demo_tensor_heatmap.png) | ![Real-time Streaming Sensor](docs/images/demo_streaming_last_frame.png) |
 
-## Install
+## Quick Start
 
 ```powershell
 dotnet add package Glacier.Plot
 ```
-
-## Quick Start
 
 ```csharp
 using Glacier.Plot.Core;
@@ -36,11 +37,7 @@ using Glacier.Polaris;
 
 var df = DataFrame.ReadParquet("telemetry_10m.parquet");
 
-using var fig = new Figure
-{
-    Title = "Sensor Telemetry",
-    Theme = PlotTheme.Dark
-};
+using var fig = new Figure { Title = "Sensor Telemetry", Theme = PlotTheme.Dark };
 fig.XAxis.Label = "Timestamp (s)";
 fig.YAxis.Label = "Voltage (V)";
 
@@ -49,40 +46,49 @@ fig.SavePng("output_4k.png", width: 3840, height: 2160);
 fig.SaveSvg("output_vector.svg", width: 1920, height: 1080);
 ```
 
-## What You Can Do
+## Key Capabilities
 
-- **Plot dense time series & heatmaps (`Figure`):** Add `SignalPlot`, `ScatterPlot`, `BarPlot`, `HistogramPlot`, `HeatmapPlot`, and lock-free `StreamingLinePlot` series with `PlotTheme` styling and `Legend` layout.
-- **Downsample millions of points (`LttbKernels`, `MinMaxKernels`, `GpuPlotAccelerator`):** Run uniform/strided LTTB and Min-Max decimation across AVX-512 / AVX2 CPU lanes or offload `MinMaxDownsample`, coordinate transforms, and bucket averages to NVIDIA CUDA via `GpuTarget.Auto`.
-- **Build grammar-of-graphics statistical charts (`Chart`):** Construct `Chart.FromDataFrame(df)` pipelines with `Encode`, `FacetGrid`, `GeomViolin`, box/boxen plots, 1D/2D KDE (`GpuStatsAccelerator`), regression plots, and correlation summaries.
-- **Consume Polaris & Tensor data directly (`PolarisPlotExtensions`, `TensorPlotExtensions`):** Plot `ISeries`, `DataFrame` columns, and `Tensor<float>` buffers without copying data, and export via `GlacierGraphicsPlotExtensions` or `SvgGraphicsCanvas`.
-
-## Platform & Compatibility
-
-`Glacier.Plot` targets `.NET 10` (`net10.0`) with `<IsAotCompatible>true</IsAotCompatible>`. GPU acceleration uses the NVIDIA CUDA driver API (`CudaPlotContext`) and falls back to multi-core AVX-512 / AVX2 SIMD kernels via `GpuTarget.Auto` or `GpuTarget.Cpu` (`GpuTarget.Amd` throws `PlatformNotSupportedException`).
+| Area | What It Covers | Execution Edge |
+| :--- | :--- | :--- |
+| **Core Plottables** | `SignalPlot`, `ScatterPlot`, `BarPlot`, `HistogramPlot`, `HeatmapPlot`, `StreamingLinePlot` | Pooled `VectorPath` geometry and cacheline-padded SPSC streaming |
+| **Decimation & GPU** | `LttbKernels`, `MinMaxKernels`, `GpuPlotAccelerator`, `GpuStatsAccelerator` | AVX-512/AVX2 SIMD or NVIDIA CUDA (`GpuTarget.Auto`, CPU fallback on AMD/Intel) |
+| **Statistical Grammar** | `Chart.FromDataFrame(df)`, `Encode`, `FacetGrid`, `GeomViolin`, box/boxen, 1D/2D KDE | Zero-copy `Polaris` and `Tensor<float>` interop |
+| **Outputs & Runtime** | `.NET 10` (`IsAotCompatible=true`), `CpuGraphicsCanvas`, `SvgGraphicsCanvas` | Crisp 4K PNG raster and vector SVG exports with zero external native binaries |
 
 ## Benchmarks
 
-Measured on this workstation (`.NET 10.0.15` Release x64, `AMD Ryzen AI 9 HX 370`, `NVIDIA GeForce RTX 4060 Laptop GPU`):
+Measured on Windows 11 (`.NET 10.0.15` Release x64, `AMD Ryzen AI 9 HX 370`, `NVIDIA GeForce RTX 4060 Laptop GPU`):
 
 | Benchmark | Workload | Latency | Throughput | Backend |
 | :--- | :--- | ---: | ---: | :--- |
-| `LttbKernels.DownsampleUniform` | 100,000 pts -> 1,920 px | 0.102 ms | 982.7 M pts/s | CPU SIMD |
-| `LttbKernels.DownsampleUniform` | 1,000,000 pts -> 1,920 px | 0.383 ms | 2,611.5 M pts/s | CPU SIMD |
-| `LttbKernels.DownsampleUniform` | 10,000,000 pts -> 1,920 px | 2.558 ms | 3,909.8 M pts/s | CPU SIMD |
-| `MinMaxKernels.DownsampleUniform` | 10,000,000 pts -> 1,920 px | 1.756 ms | 5,693.5 M pts/s | CPU SIMD |
-| `GpuPlotAccelerator.MinMaxDownsample` | 1,000,000 pts -> 2,000 px | 0.796 ms | 1,255.5 M pts/s | RTX 4060 CUDA |
+| `LttbKernels.DownsampleUniform` | 100k -> 1,920 px | 0.102 ms | 982.7 M pts/s | CPU SIMD |
+| `LttbKernels.DownsampleUniform` | 10M -> 1,920 px | 2.558 ms | 3,909.8 M pts/s | CPU SIMD |
+| `MinMaxKernels.DownsampleUniform` | 10M -> 1,920 px | 1.756 ms | 5,693.5 M pts/s | CPU SIMD |
+| `GpuPlotAccelerator.MinMaxDownsample` | 1M -> 2,000 px | 0.796 ms | 1,255.5 M pts/s | RTX 4060 CUDA |
 
-See [docs/benchmarks.md](docs/benchmarks.md) for commands and environment details.
+## Go Deeper
 
-## Documentation
+- [Tutorial 01: Getting Started](docs/tutorials/01_getting_started.md) — run the 10M-point demo and plot your first `DataFrame`
+- [User Manual](docs/manual.md) — `Figure`, plottables, decimation kernels, CUDA offload, and grammar-of-graphics `Chart`
+- [Architecture](docs/architecture.md) — span pipeline, shared `CudaPlotContext`, SIMD kernels, and `StreamingLinePlot`
+- [Benchmarks](docs/benchmarks.md) and [Changelog](CHANGELOG.md) — full hardware telemetry and release history (`v1.2.1`–`v1.2.5`)
+- [Sample Demo](samples/Glacier.Plot.Demo/Program.cs) — runnable 10M-point telemetry, heatmap, and streaming console app
 
-- [User Manual](docs/manual.md) — `Figure`, plottables, decimation kernels, CUDA offload, statistical grammar `Chart`, and interop APIs
-- [Architecture](docs/architecture.md) — Span-based pipeline, shared `CudaPlotContext`, SIMD kernels, and lock-free `StreamingLinePlot`
-- [Benchmarks](docs/benchmarks.md) — Reproducible CPU SIMD and GPU decimation numbers
-- [Changelog](CHANGELOG.md) — Release history (`v1.2.1` – `v1.2.2`)
+## Part of the Glacier Ecosystem
 
-## License & Credits
+`Glacier.Plot` serves as the charting layer across the [Glacier Ecosystem](https://github.com/ian-cowley/Glacier.Ecosystem), reading live columns and rendering surfaces directly in-process:
 
-Licensed under the [MIT License](LICENSE).
+- [Glacier.Graphics](https://github.com/ian-cowley/Glacier.Graphics) — pure managed vector rasterizer and PNG/SVG backend
+- [Glacier.Polaris](https://github.com/ian-cowley/Glacier.Polaris) — zero-copy columnar `DataFrame` source for `PolarisPlotExtensions`
+- [Glacier.Desktop](https://github.com/ian-cowley/Glacier.Desktop) — embeds interactive `PlotCanvas` figures inside native desktop windows
+- [Glacier.Notebook](https://github.com/ian-cowley/Glacier.Notebook) — renders `Figure` outputs inline as crisp SVG cells
 
-Developed by Ian Cowley, Antigravity (Google DeepMind) and Claude.
+## Credits & Support
+
+Created by **Ian Cowley** — **[Glacier Software](https://glaciersoftware.dev/)** · MIT License ([LICENSE](LICENSE))  
+Developed with Antigravity (Google DeepMind) and Claude.
+
+- **Website & Docs:** [glaciersoftware.dev](https://glaciersoftware.dev/)
+- **All Repositories:** [github.com/ian-cowley](https://github.com/ian-cowley)
+- **GitHub Sponsors:** [github.com/sponsors/ian-cowley](https://github.com/sponsors/ian-cowley)
+- **Buy Me a Coffee:** [buymeacoffee.com/glaciersoftware](https://buymeacoffee.com/glaciersoftware)

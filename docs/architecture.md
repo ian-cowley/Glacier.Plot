@@ -5,6 +5,16 @@
 ## 1. Rendering & Compute Pipeline
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 flowchart LR
     Src["DataFrame Series / Tensor&lt;float&gt; / Spans"] --> Dec["Decimation &amp; Stats\nLttbKernels / MinMaxKernels / GpuPlotAccelerator"]
     Dec -- "GpuTarget.Auto (>= 32k pts)" --> Cuda["CudaPlotContext\n(nvcuda.dll / PTX Streams)"]
