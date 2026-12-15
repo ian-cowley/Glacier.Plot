@@ -24,26 +24,121 @@ public class GpuPlotTests
     {
         bool nvidia = GpuPlotAccelerator.IsNvidiaAvailable;
         bool amd = GpuPlotAccelerator.IsAmdAvailable;
+        bool vulkan = GpuPlotAccelerator.IsVulkanAvailable;
         bool any = GpuPlotAccelerator.IsGpuAvailable;
-        Assert.False(amd);
-        Assert.Equal(any, nvidia || amd);
+        Assert.Equal(any, nvidia || amd || vulkan);
     }
 
     [Fact]
-    public void GpuTarget_Amd_ThrowsPlatformNotSupportedException()
+    public void GpuTarget_ExplicitTargets_RespectAvailabilityAndHonestExceptions()
     {
-        float[] x = [0f, 1f, 2f, 3f];
-        float[] y = [1f, 2f, 3f, 4f];
-        float[] ox = new float[4];
-        float[] oy = new float[4];
-        var conv = new CoordinateConverter(new PlotDimensions(400, 300), new AxisLimits(0, 3, 1, 4));
+        int n = 40_000;
+        int width = 1_000;
+        float[] x = new float[n];
+        float[] y = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            x[i] = i * 0.25f;
+            y[i] = MathF.Sin(i * 0.01f) * 100f;
+        }
 
-        Assert.Throws<PlatformNotSupportedException>(() =>
-            GpuPlotAccelerator.MinMaxDownsample(x, y, 2, ox, oy, GpuTarget.Amd));
-        Assert.Throws<PlatformNotSupportedException>(() =>
-            GpuPlotAccelerator.TransformCoordinates(x, y, ox, oy, conv, GpuTarget.Amd));
-        Assert.Throws<PlatformNotSupportedException>(() =>
-            GpuPlotAccelerator.ComputeBucketAverages(x, y, 2, ox, oy, GpuTarget.Amd));
+        float[] oxCpu = new float[width * 2];
+        float[] oyCpu = new float[width * 2];
+        int cpuWritten = GpuPlotAccelerator.MinMaxDownsample(x, y, width, oxCpu, oyCpu, GpuTarget.Cpu);
+
+        float[] ox = new float[width * 2];
+        float[] oy = new float[width * 2];
+        float[] txCpu = new float[n];
+        float[] tyCpu = new float[n];
+        float[] txGpu = new float[n];
+        float[] tyGpu = new float[n];
+        float[] bxCpu = new float[width];
+        float[] byCpu = new float[width];
+        float[] bxGpu = new float[width];
+        float[] byGpu = new float[width];
+        var conv = new CoordinateConverter(new PlotDimensions(400, 300), new AxisLimits(0, 10000, -100, 100));
+
+        GpuPlotAccelerator.TransformCoordinates(x, y, txCpu, tyCpu, conv, GpuTarget.Cpu);
+        GpuPlotAccelerator.ComputeBucketAverages(x, y, width, bxCpu, byCpu, GpuTarget.Cpu);
+
+        if (GpuPlotAccelerator.IsAmdAvailable)
+        {
+            int amdWritten = GpuPlotAccelerator.MinMaxDownsample(x, y, width, ox, oy, GpuTarget.Amd);
+            Assert.Equal(cpuWritten, amdWritten);
+            for (int i = 0; i < amdWritten; i++)
+            {
+                Assert.Equal(oxCpu[i], ox[i], 3);
+                Assert.Equal(oyCpu[i], oy[i], 3);
+            }
+
+            GpuPlotAccelerator.TransformCoordinates(x, y, txGpu, tyGpu, conv, GpuTarget.Amd);
+            for (int i = 0; i < n; i++)
+            {
+                Assert.Equal(txCpu[i], txGpu[i], 1e-2f);
+                Assert.Equal(tyCpu[i], tyGpu[i], 1e-2f);
+            }
+
+            GpuPlotAccelerator.ComputeBucketAverages(x, y, width, bxGpu, byGpu, GpuTarget.Amd);
+            for (int i = 0; i < width; i++)
+            {
+                Assert.Equal(bxCpu[i], bxGpu[i], 1e-2f);
+                Assert.Equal(byCpu[i], byGpu[i], 1e-2f);
+            }
+        }
+
+        if (GpuPlotAccelerator.IsVulkanAvailable)
+        {
+            int vkWritten = GpuPlotAccelerator.MinMaxDownsample(x, y, width, ox, oy, GpuTarget.Vulkan);
+            Assert.Equal(cpuWritten, vkWritten);
+            for (int i = 0; i < vkWritten; i++)
+            {
+                Assert.Equal(oxCpu[i], ox[i], 1e-3f);
+                Assert.Equal(oyCpu[i], oy[i], 1e-3f);
+            }
+
+            GpuPlotAccelerator.TransformCoordinates(x, y, txGpu, tyGpu, conv, GpuTarget.Vulkan);
+            for (int i = 0; i < n; i++)
+            {
+                Assert.Equal(txCpu[i], txGpu[i], 1e-2f);
+                Assert.Equal(tyCpu[i], tyGpu[i], 1e-2f);
+            }
+
+            GpuPlotAccelerator.ComputeBucketAverages(x, y, width, bxGpu, byGpu, GpuTarget.Vulkan);
+            for (int i = 0; i < width; i++)
+            {
+                Assert.Equal(bxCpu[i], bxGpu[i], 1e-2f);
+                Assert.Equal(byCpu[i], byGpu[i], 1e-2f);
+            }
+        }
+
+        using (GpuPlotContext.BeginTestAmdUnavailableScope())
+        {
+            Assert.Throws<PlatformNotSupportedException>(() =>
+                GpuPlotAccelerator.MinMaxDownsample(x, y, width, ox, oy, GpuTarget.Amd));
+            Assert.Throws<PlatformNotSupportedException>(() =>
+                GpuPlotAccelerator.TransformCoordinates(x, y, txGpu, tyGpu, conv, GpuTarget.Amd));
+            Assert.Throws<PlatformNotSupportedException>(() =>
+                GpuPlotAccelerator.ComputeBucketAverages(x, y, width, bxGpu, byGpu, GpuTarget.Amd));
+        }
+
+        using (GpuPlotContext.BeginTestVulkanUnavailableScope())
+        {
+            Assert.Throws<PlatformNotSupportedException>(() =>
+                GpuPlotAccelerator.MinMaxDownsample(x, y, width, ox, oy, GpuTarget.Vulkan));
+            Assert.Throws<PlatformNotSupportedException>(() =>
+                GpuPlotAccelerator.TransformCoordinates(x, y, txGpu, tyGpu, conv, GpuTarget.Vulkan));
+            Assert.Throws<PlatformNotSupportedException>(() =>
+                GpuPlotAccelerator.ComputeBucketAverages(x, y, width, bxGpu, byGpu, GpuTarget.Vulkan));
+        }
+
+        if (GpuPlotAccelerator.IsVulkanAvailable)
+        {
+            using (GpuPlotContext.BeginTestExecutionFailureScope())
+            {
+                Assert.Throws<InvalidOperationException>(() =>
+                    GpuPlotAccelerator.MinMaxDownsample(x, y, width, ox, oy, GpuTarget.Vulkan));
+            }
+        }
     }
 
     [Fact]
@@ -252,7 +347,13 @@ public class GpuPlotTests
         using (CudaPlotContext.BeginTestNvidiaUnavailableScope())
         {
             Assert.False(GpuPlotAccelerator.IsNvidiaAvailable);
-            Assert.False(GpuPlotAccelerator.IsGpuAvailable);
+            Assert.Equal(GpuPlotAccelerator.IsAmdAvailable || GpuPlotAccelerator.IsVulkanAvailable, GpuPlotAccelerator.IsGpuAvailable);
+
+            using (GpuPlotContext.BeginTestAmdUnavailableScope())
+            using (GpuPlotContext.BeginTestVulkanUnavailableScope())
+            {
+                Assert.False(GpuPlotAccelerator.IsGpuAvailable);
+            }
 
             Assert.Throws<PlatformNotSupportedException>(() =>
                 GpuPlotAccelerator.MinMaxDownsample(xSmall, ySmall, 4, oxSmall, oySmall, GpuTarget.Nvidia));

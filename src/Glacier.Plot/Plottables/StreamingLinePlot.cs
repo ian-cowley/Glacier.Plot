@@ -13,7 +13,7 @@ using Glacier.Plot.Decimation;
 /// Thread-safe SPSC unmanaged circular ring buffer line plot engineered for zero-allocation 60/120 FPS real-time streaming feeds.
 /// Uses 128-byte cache-line <see cref="PaddedCursor"/> isolation and sequence-stamped lock-free snapshots.
 /// </summary>
-public sealed unsafe class StreamingLinePlot : IPlottable, IDisposable
+public sealed unsafe class StreamingLinePlot : IHitTestablePlottable, IVersionNotifyingPlottable, IDisposable
 {
     [StructLayout(LayoutKind.Explicit, Size = 128)]
     private struct PaddedProducerState
@@ -47,6 +47,9 @@ public sealed unsafe class StreamingLinePlot : IPlottable, IDisposable
     private PaddedCursor _consumer;
     private readonly VectorPath _path = new();
     private int _disposed;
+    private Action? _onChanged;
+
+    void IVersionNotifyingPlottable.AttachVersionNotifier(Action? onChanged) => _onChanged = onChanged;
 
     public string? Label { get; set; }
     public PlotStyle Style { get; set; } = new() { Color = Colors.Cyan, StrokeWidth = 2.0f };
@@ -89,6 +92,7 @@ public sealed unsafe class StreamingLinePlot : IPlottable, IDisposable
         _producer.TotalPushed++;
 
         Volatile.Write(ref _producer.WriteSeq, seq + 2);
+        _onChanged?.Invoke();
     }
 
     public void Append(ReadOnlySpan<float> values)
@@ -124,6 +128,7 @@ public sealed unsafe class StreamingLinePlot : IPlottable, IDisposable
         }
 
         Volatile.Write(ref _producer.WriteSeq, seq + 2);
+        _onChanged?.Invoke();
     }
 
     public void Clear()
@@ -139,6 +144,7 @@ public sealed unsafe class StreamingLinePlot : IPlottable, IDisposable
         _producer.TotalPushed = 0;
 
         Volatile.Write(ref _producer.WriteSeq, seq + 2);
+        _onChanged?.Invoke();
     }
 
     private void SnapshotInto(float[] dest, out int outCount, out long outTotalPushed)
@@ -251,6 +257,58 @@ public sealed unsafe class StreamingLinePlot : IPlottable, IDisposable
         }
     }
 
+    public bool TryHitTest(
+        float pixelX,
+        float pixelY,
+        in CoordinateConverter converter,
+        float maxRadiusPixels,
+        out HitTestResult result)
+    {
+        result = default;
+        if (Volatile.Read(ref _disposed) != 0 || maxRadiusPixels < 0f) return false;
+        if (Volatile.Read(ref _producer.Count) == 0) return false;
+
+        float[] rented = ArrayPool<float>.Shared.Rent(_capacity);
+        try
+        {
+            SnapshotInto(rented, out int count, out long totalPushed);
+            if (count == 0) return false;
+
+            double startX = Math.Max(0, totalPushed - count);
+            float maxDistSq = maxRadiusPixels * maxRadiusPixels;
+            float bestDistSq = float.MaxValue;
+            int bestIdx = -1;
+            float bestDataX = 0f, bestDataY = 0f, bestPx = 0f, bestPy = 0f;
+
+            for (int i = 0; i < count; i++)
+            {
+                float dxVal = (float)(startX + i);
+                float dyVal = rented[i];
+                float px = converter.GetPixelX(dxVal);
+                float py = converter.GetPixelY(dyVal);
+                float distSq = (px - pixelX) * (px - pixelX) + (py - pixelY) * (py - pixelY);
+                if (distSq <= maxDistSq && distSq < bestDistSq)
+                {
+                    bestDistSq = distSq;
+                    bestIdx = i;
+                    bestDataX = dxVal;
+                    bestDataY = dyVal;
+                    bestPx = px;
+                    bestPy = py;
+                }
+            }
+
+            if (bestIdx < 0) return false;
+
+            result = new HitTestResult(this, bestIdx, bestDataX, bestDataY, bestPx, bestPy, MathF.Sqrt(bestDistSq), Label);
+            return true;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(rented);
+        }
+    }
+
     public void Render(IGraphicsCanvas canvas, CoordinateConverter converter, PlotTheme theme)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -336,6 +394,7 @@ public sealed unsafe class StreamingLinePlot : IPlottable, IDisposable
                 _buffer = null;
             }
             _path.Clear();
+            _onChanged = null;
             GC.SuppressFinalize(this);
         }
     }

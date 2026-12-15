@@ -14,6 +14,9 @@ From the `Glacier.Plot` root directory:
 ```powershell
 dotnet build Glacier.Plot.slnx -c Release
 dotnet test Glacier.Plot.slnx -c Release
+
+# On CPU-only CI runners without GPU drivers:
+dotnet test tests/Glacier.Plot.Tests/Glacier.Plot.Tests.csproj -c Release --filter "Hardware!=Gpu"
 ```
 
 ## Step 2: Run the 10M-Point Demo

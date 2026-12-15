@@ -11,7 +11,7 @@
 
 If you plot telemetry, training curves, or multi-million-row sensor streams in .NET, `Glacier.Plot` renders publication-ready PNG and SVG charts directly on top of `Glacier.Graphics` without calling into Python or native C++ plotting libraries.
 
-Under the hood, `Figure` and `Chart` read contiguous spans straight from `Glacier.Polaris` columns and `Glacier.Tensor` buffers, downsample oversized series with AVX-512/AVX2 LTTB and Min-Max kernels or NVIDIA CUDA PTX streams, and feed lock-free ring buffers into live desktop or notebook views.
+Under the hood, `Figure` and `Chart` read contiguous spans straight from `Glacier.Polaris` columns and `Glacier.Tensor` buffers, downsample oversized series with AVX-512/AVX2 LTTB and Min-Max kernels or multi-backend GPU compute (NVIDIA CUDA, AMD ROCm/HIP, and Vulkan 1.3), and feed lock-free ring buffers or zero-allocation `SignalPlot.UpdateData` updates into live desktop or notebook views.
 
 ![Glacier.Plot Overview](assets/overview.jpg)
 
@@ -43,6 +43,8 @@ fig.YAxis.Label = "Voltage (V)";
 
 fig.PlotLine(df.GetColumn("Timestamp"), df.GetColumn("Voltage"), label: "Sensor Voltage", color: Colors.Cyan);
 fig.SavePng("output_4k.png", width: 3840, height: 2160);
+fig.SaveJpeg("output.jpg", width: 1920, height: 1080, quality: 90);
+fig.SaveWebp("output.webp", width: 1920, height: 1080);
 fig.SaveSvg("output_vector.svg", width: 1920, height: 1080);
 ```
 
@@ -50,28 +52,33 @@ fig.SaveSvg("output_vector.svg", width: 1920, height: 1080);
 
 | Area | What It Covers | Execution Edge |
 | :--- | :--- | :--- |
-| **Core Plottables** | `SignalPlot`, `ScatterPlot`, `BarPlot`, `HistogramPlot`, `HeatmapPlot`, `StreamingLinePlot` | Pooled `VectorPath` geometry and cacheline-padded SPSC streaming |
-| **Decimation & GPU** | `LttbKernels`, `MinMaxKernels`, `GpuPlotAccelerator`, `GpuStatsAccelerator` | AVX-512/AVX2 SIMD or NVIDIA CUDA (`GpuTarget.Auto`, CPU fallback on AMD/Intel) |
-| **Statistical Grammar** | `Chart.FromDataFrame(df)`, `Encode`, `FacetGrid`, `GeomViolin`, box/boxen, 1D/2D KDE | Zero-copy `Polaris` and `Tensor<float>` interop |
-| **Outputs & Runtime** | `.NET 10` (`IsAotCompatible=true`), `CpuGraphicsCanvas`, `SvgGraphicsCanvas` | Crisp 4K PNG raster and vector SVG exports with zero external native binaries |
+| **Core & Domain Plottables** | `SignalPlot` (`UpdateData`), `ScatterPlot`, `BarPlot`, `HistogramPlot`, `HeatmapPlot`, `StreamingLinePlot`, `OhlcPlot`, `CandlestickPlot`, `ContourPlot`, `Surface3DPlot` | Pooled `VectorPath` geometry, zero-alloc steady-state updates, Marching Squares contours, and shaded 3D surfaces |
+| **Interactive Viewport** | Monotonic `Figure.Version`, `Pan`, cursor-anchored `ZoomAt`, `ResetZoom`, `HitTest`, `HitTestAll`, `RemovePlottable` | Fast hit-testing via `IHitTestablePlottable` and zero-waste dirty-frame skipping |
+| **Decimation & Multi-GPU** | `LttbKernels`, `MinMaxKernels`, `GpuPlotAccelerator`, `GpuStatsAccelerator` | AVX-512/AVX2 SIMD plus NVIDIA CUDA, AMD ROCm/HIP (`glacier_plot_kernels.hsaco`), and Vulkan 1.3 (`GpuTarget`) |
+| **Statistical Grammar** | `Chart.FromDataFrame(df)`, `Encode`, `FacetGrid`, `GeomViolin`, box/boxen, 1D/2D KDE | Zero-copy `Polaris` (`PlotOhlc`, `PlotCandlestick`) and `Tensor<float>` (`PlotContour`, `PlotSurface3D`) interop |
+| **Outputs & Runtime** | `.NET 10` (`IsAotCompatible=true`, `EnableTrimAnalyzer`, `EnableAotAnalyzer`), PNG, JPEG, lossless WebP, `Glacier.Graphics.Svg`, `TileComputePlotCanvas` | Pure managed exports and `VectorCommandBuffer` / `GpuTileComputeRasterizer` integration with zero reflection |
 
 ## Benchmarks
 
-Measured on Windows 11 (`.NET 10.0.15` Release x64, `AMD Ryzen AI 9 HX 370`, `NVIDIA GeForce RTX 4060 Laptop GPU`):
+Measured on Windows 11 (`.NET 10` Release x64, `AMD Ryzen AI 9 HX 370`, `NVIDIA GeForce RTX 4060 Laptop GPU`, `AMD Radeon 890M`):
 
-| Benchmark | Workload | Latency | Throughput | Backend |
+| Benchmark | Workload | Latency | Throughput / Output | Backend |
 | :--- | :--- | ---: | ---: | :--- |
-| `LttbKernels.DownsampleUniform` | 100k -> 1,920 px | 0.102 ms | 982.7 M pts/s | CPU SIMD |
-| `LttbKernels.DownsampleUniform` | 10M -> 1,920 px | 2.558 ms | 3,909.8 M pts/s | CPU SIMD |
-| `MinMaxKernels.DownsampleUniform` | 10M -> 1,920 px | 1.756 ms | 5,693.5 M pts/s | CPU SIMD |
-| `GpuPlotAccelerator.MinMaxDownsample` | 1M -> 2,000 px | 0.796 ms | 1,255.5 M pts/s | RTX 4060 CUDA |
+| `LttbKernels.DownsampleUniform` | 10M -> 1,920 px | 2.461 ms | 4,063.4 M pts/s | CPU SIMD |
+| `MinMaxKernels.DownsampleUniform` | 10M -> 1,920 px | 1.685 ms | 5,935.5 M pts/s | CPU SIMD |
+| `GpuPlotAccelerator.MinMaxDownsample` | 1M -> 2,000 px | 0.800 ms | 1,250.6 M pts/s | RTX 4060 CUDA |
+| `GpuPlotAccelerator.MinMaxDownsample` | 1M -> 2,000 px | 0.816 ms | 1,225.8 M pts/s | Radeon 890M HIP |
+| `GpuPlotAccelerator.MinMaxDownsample` | 1M -> 2,000 px | 0.971 ms | 1,030.0 M pts/s | Vulkan SPIR-V 1.3 |
+| `GpuStatsAccelerator.EvaluateKde` | 100k x 256 grid | 2.254 ms | 11,358.0 M evals/s | RTX 4060 CUDA |
+| `SignalPlot.UpdateData` | 100k floats | 0.007 ms/op | 0 B alloc/op | In-place Span |
+| `OhlcPlot` -> PNG / JPEG / WebP | 250 bars, 1280x720 | 9.56 / 30.02 / 39.30 ms | 140.9 / 98.5 / 49.9 KB | Glacier.Graphics 2.0 |
 
 ## Go Deeper
 
 - [Tutorial 01: Getting Started](docs/tutorials/01_getting_started.md) — run the 10M-point demo and plot your first `DataFrame`
-- [User Manual](docs/manual.md) — `Figure`, plottables, decimation kernels, CUDA offload, and grammar-of-graphics `Chart`
-- [Architecture](docs/architecture.md) — span pipeline, shared `CudaPlotContext`, SIMD kernels, and `StreamingLinePlot`
-- [Benchmarks](docs/benchmarks.md) and [Changelog](CHANGELOG.md) — full hardware telemetry and release history (`v1.2.1`–`v1.2.5`)
+- [User Manual](docs/manual.md) — `Figure` (`Version`, `Pan`/`ZoomAt`/`HitTest`), financial/contour/3D plottables, multi-GPU offload, and `Chart`
+- [Architecture](docs/architecture.md) — span pipeline, shared `GpuPlotContext` (CUDA/HIP/Vulkan), `TileComputePlotCanvas`, and SIMD kernels
+- [Upgrade Plan (`v2.0.0`)](docs/V2_UPGRADE_PLAN.md), [Benchmarks](docs/benchmarks.md), and [Changelog](CHANGELOG.md) — full hardware telemetry and release history (`v1.2.1`–`v2.0.0`)
 - [Sample Demo](samples/Glacier.Plot.Demo/Program.cs) — runnable 10M-point telemetry, heatmap, and streaming console app
 
 ## Part of the Glacier Ecosystem

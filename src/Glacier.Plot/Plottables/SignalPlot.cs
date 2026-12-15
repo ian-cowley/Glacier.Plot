@@ -8,18 +8,22 @@ using Glacier.Plot.Core;
 using Glacier.Plot.Decimation;
 
 /// <summary>
-/// Ultra-high-speed continuous line plot designed for datasets from tens of points to tens of millions of points.
+/// High-speed continuous line plot designed for datasets from tens of points to tens of millions of points.
 /// Automatically applies SIMD LTTB / MinMax downsampling directly to VectorPath without intermediate point allocations.
+/// Supports zero-allocation in-place data updates via <see cref="UpdateData(ReadOnlySpan{float}, float?, float?)"/>.
 /// </summary>
-public sealed class SignalPlot : IPlottable, IDisposable
+public sealed class SignalPlot : IHitTestablePlottable, IVersionNotifyingPlottable, IDisposable
 {
-    private readonly ReadOnlyMemory<float> _xMemory;
-    private readonly ReadOnlyMemory<float> _yMemory;
-    private readonly int _count;
-    private readonly bool _isUniform;
-    private readonly float _xStart;
-    private readonly float _xStep;
+    private ReadOnlyMemory<float> _xMemory;
+    private ReadOnlyMemory<float> _yMemory;
+    private float[]? _ownedXBuffer;
+    private float[]? _ownedYBuffer;
+    private int _count;
+    private bool _isUniform;
+    private float _xStart;
+    private float _xStep;
     private AxisLimits _cachedLimits = AxisLimits.Empty;
+    private Action? _onChanged;
 
     // Reusable VectorPath instances
     private readonly VectorPath _path = new();
@@ -29,6 +33,9 @@ public sealed class SignalPlot : IPlottable, IDisposable
     public string? Label { get; set; }
     public PlotStyle Style { get; set; } = new();
     public DecimationStrategy Decimation { get; set; } = DecimationStrategy.Auto;
+    public int PointCount => _count;
+
+    void IVersionNotifyingPlottable.AttachVersionNotifier(Action? onChanged) => _onChanged = onChanged;
 
     /// <summary>
     /// Creates a signal plot with explicit X and Y coordinates via ReadOnlyMemory without heap array duplication.
@@ -78,8 +85,17 @@ public sealed class SignalPlot : IPlottable, IDisposable
     /// Creates a signal plot with explicit X and Y coordinates.
     /// </summary>
     public SignalPlot(ReadOnlySpan<float> x, ReadOnlySpan<float> y, PlotStyle? style = null)
-        : this((ReadOnlyMemory<float>)x.ToArray(), (ReadOnlyMemory<float>)y.ToArray(), style)
     {
+        if (x.Length != y.Length)
+            throw new ArgumentException("X and Y spans must have identical length.");
+
+        _count = x.Length;
+        _ownedXBuffer = _count > 0 ? x.ToArray() : Array.Empty<float>();
+        _ownedYBuffer = _count > 0 ? y.ToArray() : Array.Empty<float>();
+        _xMemory = _ownedXBuffer;
+        _yMemory = _ownedYBuffer;
+        _isUniform = false;
+        if (style != null) Style = style;
     }
 
     /// <summary>
@@ -87,8 +103,104 @@ public sealed class SignalPlot : IPlottable, IDisposable
     /// Eliminates memory allocation for X coordinates.
     /// </summary>
     public SignalPlot(ReadOnlySpan<float> y, float xStart = 0f, float xStep = 1f, PlotStyle? style = null)
-        : this((ReadOnlyMemory<float>)y.ToArray(), xStart, xStep, style)
     {
+        _count = y.Length;
+        _ownedYBuffer = _count > 0 ? y.ToArray() : Array.Empty<float>();
+        _yMemory = _ownedYBuffer;
+        _isUniform = true;
+        _xStart = xStart;
+        _xStep = xStep;
+        if (style != null) Style = style;
+    }
+
+    /// <summary>
+    /// Updates the signal data in-place with zero-copy <see cref="ReadOnlyMemory{T}"/> uniform series data.
+    /// </summary>
+    public void UpdateData(ReadOnlyMemory<float> y, float? xStart = null, float? xStep = null)
+    {
+        _xMemory = ReadOnlyMemory<float>.Empty;
+        _yMemory = y;
+        _count = y.Length;
+        _isUniform = true;
+        if (xStart.HasValue) _xStart = xStart.Value;
+        if (xStep.HasValue) _xStep = xStep.Value;
+        _cachedLimits = AxisLimits.Empty;
+        _onChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Updates the signal data in-place with zero-copy <see cref="ReadOnlyMemory{T}"/> X and Y series data.
+    /// </summary>
+    public void UpdateData(ReadOnlyMemory<float> x, ReadOnlyMemory<float> y)
+    {
+        if (x.Length != y.Length)
+            throw new ArgumentException("X and Y memories must have identical length.");
+
+        _xMemory = x;
+        _yMemory = y;
+        _count = x.Length;
+        _isUniform = false;
+        _cachedLimits = AxisLimits.Empty;
+        _onChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Copies <paramref name="y"/> into a reusable internal buffer without heap allocations once capacity is established.
+    /// </summary>
+    public void UpdateData(ReadOnlySpan<float> y, float? xStart = null, float? xStep = null)
+    {
+        int len = y.Length;
+        if (_ownedYBuffer == null || _ownedYBuffer.Length < len)
+        {
+            int newCap = _ownedYBuffer == null ? len : Math.Max(len, _ownedYBuffer.Length * 2);
+            _ownedYBuffer = newCap > 0 ? new float[newCap] : Array.Empty<float>();
+        }
+
+        if (len > 0)
+            y.CopyTo(_ownedYBuffer.AsSpan(0, len));
+
+        _xMemory = ReadOnlyMemory<float>.Empty;
+        _yMemory = _ownedYBuffer.AsMemory(0, len);
+        _count = len;
+        _isUniform = true;
+        if (xStart.HasValue) _xStart = xStart.Value;
+        if (xStep.HasValue) _xStep = xStep.Value;
+        _cachedLimits = AxisLimits.Empty;
+        _onChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Copies <paramref name="x"/> and <paramref name="y"/> into reusable internal buffers without heap allocations once capacity is established.
+    /// </summary>
+    public void UpdateData(ReadOnlySpan<float> x, ReadOnlySpan<float> y)
+    {
+        if (x.Length != y.Length)
+            throw new ArgumentException("X and Y spans must have identical length.");
+
+        int len = x.Length;
+        if (_ownedXBuffer == null || _ownedXBuffer.Length < len)
+        {
+            int newCap = _ownedXBuffer == null ? len : Math.Max(len, _ownedXBuffer.Length * 2);
+            _ownedXBuffer = newCap > 0 ? new float[newCap] : Array.Empty<float>();
+        }
+        if (_ownedYBuffer == null || _ownedYBuffer.Length < len)
+        {
+            int newCap = _ownedYBuffer == null ? len : Math.Max(len, _ownedYBuffer.Length * 2);
+            _ownedYBuffer = newCap > 0 ? new float[newCap] : Array.Empty<float>();
+        }
+
+        if (len > 0)
+        {
+            x.CopyTo(_ownedXBuffer.AsSpan(0, len));
+            y.CopyTo(_ownedYBuffer.AsSpan(0, len));
+        }
+
+        _xMemory = _ownedXBuffer.AsMemory(0, len);
+        _yMemory = _ownedYBuffer.AsMemory(0, len);
+        _count = len;
+        _isUniform = false;
+        _cachedLimits = AxisLimits.Empty;
+        _onChanged?.Invoke();
     }
 
     public AxisLimits GetLimits()
@@ -111,6 +223,104 @@ public sealed class SignalPlot : IPlottable, IDisposable
         }
 
         return _cachedLimits;
+    }
+
+    public bool TryHitTest(
+        float pixelX,
+        float pixelY,
+        in CoordinateConverter converter,
+        float maxRadiusPixels,
+        out HitTestResult result)
+    {
+        result = default;
+        if (_count == 0 || maxRadiusPixels < 0f) return false;
+
+        var ySpan = _yMemory.Span[.._count];
+        float maxDistSq = maxRadiusPixels * maxRadiusPixels;
+        float bestDistSq = float.MaxValue;
+        int bestIdx = -1;
+        float bestDataX = 0f, bestDataY = 0f, bestPx = 0f, bestPy = 0f;
+
+        if (_isUniform && _xStep > 0f)
+        {
+            double dataXMin = converter.GetDataX(pixelX - maxRadiusPixels);
+            double dataXMax = converter.GetDataX(pixelX + maxRadiusPixels);
+            int iStart = Math.Clamp((int)Math.Floor((dataXMin - _xStart) / _xStep) - 1, 0, _count - 1);
+            int iEnd = Math.Clamp((int)Math.Ceiling((dataXMax - _xStart) / _xStep) + 1, 0, _count - 1);
+            if (iStart > iEnd) (iStart, iEnd) = (iEnd, iStart);
+
+            for (int i = iStart; i <= iEnd; i++)
+            {
+                float dxVal = _xStart + i * _xStep;
+                float dyVal = ySpan[i];
+                float px = converter.GetPixelX(dxVal);
+                float py = converter.GetPixelY(dyVal);
+                float distSq = (px - pixelX) * (px - pixelX) + (py - pixelY) * (py - pixelY);
+                if (distSq <= maxDistSq && distSq < bestDistSq)
+                {
+                    bestDistSq = distSq;
+                    bestIdx = i;
+                    bestDataX = dxVal;
+                    bestDataY = dyVal;
+                    bestPx = px;
+                    bestPy = py;
+                }
+            }
+        }
+        else if (_isUniform)
+        {
+            for (int i = 0; i < _count; i++)
+            {
+                float dxVal = _xStart + i * _xStep;
+                float dyVal = ySpan[i];
+                float px = converter.GetPixelX(dxVal);
+                float py = converter.GetPixelY(dyVal);
+                float distSq = (px - pixelX) * (px - pixelX) + (py - pixelY) * (py - pixelY);
+                if (distSq <= maxDistSq && distSq < bestDistSq)
+                {
+                    bestDistSq = distSq;
+                    bestIdx = i;
+                    bestDataX = dxVal;
+                    bestDataY = dyVal;
+                    bestPx = px;
+                    bestPy = py;
+                }
+            }
+        }
+        else
+        {
+            var xSpan = _xMemory.Span[.._count];
+            for (int i = 0; i < _count; i++)
+            {
+                float dxVal = xSpan[i];
+                float dyVal = ySpan[i];
+                float px = converter.GetPixelX(dxVal);
+                float py = converter.GetPixelY(dyVal);
+                float distSq = (px - pixelX) * (px - pixelX) + (py - pixelY) * (py - pixelY);
+                if (distSq <= maxDistSq && distSq < bestDistSq)
+                {
+                    bestDistSq = distSq;
+                    bestIdx = i;
+                    bestDataX = dxVal;
+                    bestDataY = dyVal;
+                    bestPx = px;
+                    bestPy = py;
+                }
+            }
+        }
+
+        if (bestIdx < 0) return false;
+
+        result = new HitTestResult(
+            this,
+            bestIdx,
+            bestDataX,
+            bestDataY,
+            bestPx,
+            bestPy,
+            MathF.Sqrt(bestDistSq),
+            Label);
+        return true;
     }
 
     public void Render(IGraphicsCanvas canvas, CoordinateConverter converter, PlotTheme theme)
@@ -277,5 +487,6 @@ public sealed class SignalPlot : IPlottable, IDisposable
         _path.Clear();
         _fillPath.Clear();
         _markerPath.Clear();
+        _onChanged = null;
     }
 }

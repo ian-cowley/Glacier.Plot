@@ -1,5 +1,6 @@
 namespace Glacier.Plot.Plottables;
 
+using System;
 using Glacier.Graphics;
 using Glacier.Plot.Core;
 
@@ -13,4 +14,9 @@ public interface IPlottable
     AxisLimits GetLimits();
     void Render(IGraphicsCanvas canvas, CoordinateConverter converter, PlotTheme theme);
     void Render(IGraphicsCanvas canvas, PlotDimensions dims) => Render(canvas, new CoordinateConverter(dims, GetLimits()), PlotTheme.Dark);
+}
+
+internal interface IVersionNotifyingPlottable
+{
+    void AttachVersionNotifier(Action? onChanged);
 }
