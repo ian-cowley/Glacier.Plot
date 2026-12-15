@@ -107,4 +107,84 @@ public static class PolarisPlotExtensions
         fig.PlotHistogram(df.GetColumn(column), bins, column);
         return fig;
     }
+
+    public static CandlestickPlot PlotCandlestick(
+        this Figure fig,
+        ISeries xSeries,
+        ISeries openSeries,
+        ISeries highSeries,
+        ISeries lowSeries,
+        ISeries closeSeries,
+        string? label = null)
+    {
+        return fig.PlotCandlestick(
+            xSeries.AsFloatMemory().Span,
+            openSeries.AsFloatMemory().Span,
+            highSeries.AsFloatMemory().Span,
+            lowSeries.AsFloatMemory().Span,
+            closeSeries.AsFloatMemory().Span,
+            label ?? closeSeries.Name);
+    }
+
+    public static OhlcPlot PlotOhlc(
+        this Figure fig,
+        ISeries xSeries,
+        ISeries openSeries,
+        ISeries highSeries,
+        ISeries lowSeries,
+        ISeries closeSeries,
+        string? label = null)
+    {
+        return fig.PlotOhlc(
+            xSeries.AsFloatMemory().Span,
+            openSeries.AsFloatMemory().Span,
+            highSeries.AsFloatMemory().Span,
+            lowSeries.AsFloatMemory().Span,
+            closeSeries.AsFloatMemory().Span,
+            label ?? closeSeries.Name);
+    }
+
+    public static Figure PlotCandlestick(
+        this DataFrame df,
+        string xColumn,
+        string openColumn,
+        string highColumn,
+        string lowColumn,
+        string closeColumn,
+        string? title = null)
+    {
+        var fig = new Figure { Title = title ?? "Candlestick Chart" };
+        fig.XAxis.Label = xColumn;
+        fig.YAxis.Label = closeColumn;
+        fig.PlotCandlestick(
+            df.GetColumn(xColumn),
+            df.GetColumn(openColumn),
+            df.GetColumn(highColumn),
+            df.GetColumn(lowColumn),
+            df.GetColumn(closeColumn),
+            closeColumn);
+        return fig;
+    }
+
+    public static Figure PlotOhlc(
+        this DataFrame df,
+        string xColumn,
+        string openColumn,
+        string highColumn,
+        string lowColumn,
+        string closeColumn,
+        string? title = null)
+    {
+        var fig = new Figure { Title = title ?? "OHLC Chart" };
+        fig.XAxis.Label = xColumn;
+        fig.YAxis.Label = closeColumn;
+        fig.PlotOhlc(
+            df.GetColumn(xColumn),
+            df.GetColumn(openColumn),
+            df.GetColumn(highColumn),
+            df.GetColumn(lowColumn),
+            df.GetColumn(closeColumn),
+            closeColumn);
+        return fig;
+    }
 }

@@ -8,7 +8,7 @@ using Glacier.Plot.Core;
 /// <summary>
 /// Bar chart plottable supporting numeric positions or categorical series.
 /// </summary>
-public sealed class BarPlot : IPlottable, IDisposable
+public sealed class BarPlot : IHitTestablePlottable, IDisposable
 {
     private readonly float[] _positions;
     private readonly float[] _values;
@@ -62,6 +62,64 @@ public sealed class BarPlot : IPlottable, IDisposable
         if (maxY == minY) maxY += 1f;
 
         return new AxisLimits(minX, maxX, minY, maxY).WithPadding(0.05, 0.1);
+    }
+
+    public bool TryHitTest(
+        float pixelX,
+        float pixelY,
+        in CoordinateConverter converter,
+        float maxRadiusPixels,
+        out HitTestResult result)
+    {
+        result = default;
+        if (_values.Length == 0 || maxRadiusPixels < 0f) return false;
+
+        float halfWidth = _barWidth * 0.5f;
+        float baselinePy = converter.GetPixelY(Baseline);
+        float bestDist = float.MaxValue;
+        int bestIdx = -1;
+        float bestPx = 0f, bestPy = 0f;
+
+        for (int i = 0; i < _values.Length; i++)
+        {
+            float pos = _positions[i];
+            float val = _values[i];
+            float pxLeft = converter.GetPixelX(pos - halfWidth);
+            float pxRight = converter.GetPixelX(pos + halfWidth);
+            float pyVal = converter.GetPixelY(val);
+            float top = Math.Min(pyVal, baselinePy);
+            float bottom = Math.Max(pyVal, baselinePy);
+
+            float clampedX = Math.Clamp(pixelX, pxLeft, pxRight);
+            float clampedY = Math.Clamp(pixelY, top, bottom);
+            float dx = pixelX - clampedX;
+            float dy = pixelY - clampedY;
+            float dist = MathF.Sqrt(dx * dx + dy * dy);
+            if (dist <= maxRadiusPixels && dist < bestDist)
+            {
+                bestDist = dist;
+                bestIdx = i;
+                bestPx = (pxLeft + pxRight) * 0.5f;
+                bestPy = pyVal;
+            }
+        }
+
+        if (bestIdx < 0) return false;
+
+        string? barLabel = _categoryLabels != null && bestIdx < _categoryLabels.Length
+            ? _categoryLabels[bestIdx]
+            : Label;
+
+        result = new HitTestResult(
+            this,
+            bestIdx,
+            _positions[bestIdx],
+            _values[bestIdx],
+            bestPx,
+            bestPy,
+            bestDist,
+            barLabel);
+        return true;
     }
 
     public void Render(IGraphicsCanvas canvas, CoordinateConverter converter, PlotTheme theme)

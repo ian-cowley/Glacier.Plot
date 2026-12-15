@@ -9,7 +9,7 @@ using Glacier.Plot.Core;
 /// <summary>
 /// High-speed batched scatter plot with viewport bounding box culling.
 /// </summary>
-public sealed class ScatterPlot : IPlottable, IDisposable
+public sealed class ScatterPlot : IHitTestablePlottable, IDisposable
 {
     private readonly ReadOnlyMemory<float> _xMemory;
     private readonly ReadOnlyMemory<float> _yMemory;
@@ -54,6 +54,51 @@ public sealed class ScatterPlot : IPlottable, IDisposable
 
         _cachedLimits = AxisLimits.FromData(_xMemory.Span[.._count], _yMemory.Span[.._count]);
         return _cachedLimits;
+    }
+
+    public bool TryHitTest(
+        float pixelX,
+        float pixelY,
+        in CoordinateConverter converter,
+        float maxRadiusPixels,
+        out HitTestResult result)
+    {
+        result = default;
+        if (_count == 0 || maxRadiusPixels < 0f) return false;
+
+        var xSpan = _xMemory.Span[.._count];
+        var ySpan = _yMemory.Span[.._count];
+        float maxDistSq = maxRadiusPixels * maxRadiusPixels;
+        float bestDistSq = float.MaxValue;
+        int bestIdx = -1;
+        float bestPx = 0f, bestPy = 0f;
+
+        for (int i = 0; i < _count; i++)
+        {
+            float px = converter.GetPixelX(xSpan[i]);
+            float py = converter.GetPixelY(ySpan[i]);
+            float distSq = (px - pixelX) * (px - pixelX) + (py - pixelY) * (py - pixelY);
+            if (distSq <= maxDistSq && distSq < bestDistSq)
+            {
+                bestDistSq = distSq;
+                bestIdx = i;
+                bestPx = px;
+                bestPy = py;
+            }
+        }
+
+        if (bestIdx < 0) return false;
+
+        result = new HitTestResult(
+            this,
+            bestIdx,
+            xSpan[bestIdx],
+            ySpan[bestIdx],
+            bestPx,
+            bestPy,
+            MathF.Sqrt(bestDistSq),
+            Label);
+        return true;
     }
 
     public void Render(IGraphicsCanvas canvas, CoordinateConverter converter, PlotTheme theme)

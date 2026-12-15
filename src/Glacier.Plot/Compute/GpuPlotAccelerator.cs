@@ -1,38 +1,47 @@
+// <copyright file="GpuPlotAccelerator.cs" company="Glacier High-Performance Ecosystem">
+// Copyright (c) 2026 Ian Cowley. All rights reserved.
+// Licensed under the MIT License.
+// </copyright>
+
 using System;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Threading.Tasks;
+using Glacier.Gpu.Common;
 using Glacier.Gpu.Drivers;
+using Glacier.Gpu.Engines;
 using Glacier.Plot.Core;
 using Glacier.Plot.Decimation;
 
 namespace Glacier.Plot.Compute;
 
 /// <summary>
-/// Hardware GPU and SIMD CPU accelerator for Glacier.Plot decimation and coordinate transforms.
-/// Executes CUDA PTX compute kernels via <see cref="CudaPlotContext"/> on NVIDIA GPUs
-/// and multi-core AVX-512 / AVX2 SIMD kernels on CPU hosts.
+/// Multi-backend hardware GPU and SIMD CPU accelerator for Glacier.Plot decimation and coordinate transforms.
+/// Executes compute kernels across NVIDIA CUDA (PTX), AMD ROCm/HIP (COv5 HSACO via <see cref="AmdRdnaEngine"/>),
+/// and universal Vulkan 1.1–1.3+ compute (SPIR-V via <see cref="VulkanEngine"/>) using <c>Glacier.Gpu 2.0.0</c>,
+/// with multi-core AVX-512 / AVX2 SIMD kernels on CPU hosts.
 /// </summary>
 public static unsafe class GpuPlotAccelerator
 {
     /// <summary>Gets whether NVIDIA CUDA PTX hardware acceleration is initialized and available.</summary>
-    public static bool IsNvidiaAvailable => CudaPlotContext.IsNvidiaAvailable;
+    public static bool IsNvidiaAvailable => GpuPlotContext.IsNvidiaAvailable;
+
+    /// <summary>Gets whether AMD ROCm/HIP (or AMD hardware Vulkan) GPU kernel offload is available.</summary>
+    public static bool IsAmdAvailable => GpuPlotContext.IsAmdAvailable;
+
+    /// <summary>Gets whether universal hardware Vulkan compute kernel offload is available.</summary>
+    public static bool IsVulkanAvailable => GpuPlotContext.IsVulkanAvailable;
+
+    /// <summary>Gets whether any bare-metal GPU kernel acceleration backend is available.</summary>
+    public static bool IsGpuAvailable => GpuPlotContext.IsGpuAvailable;
 
     /// <summary>
-    /// Gets whether AMD HIP GPU kernel offload is available.
-    /// Always <see langword="false"/>; embedded compute kernels target NVVM PTX, and <see cref="GpuTarget.Amd"/> throws <see cref="PlatformNotSupportedException"/>.
+    /// Releases all pooled CUDA, AMD HIP, and Vulkan buffers, streams, pipelines, loaded modules,
+    /// and active device contexts. Safe to call multiple times; subsequent GPU calls re-initialize cleanly.
     /// </summary>
-    public static bool IsAmdAvailable => false;
-
-    /// <summary>Gets whether bare-metal GPU kernel acceleration is available.</summary>
-    public static bool IsGpuAvailable => IsNvidiaAvailable;
-
-    /// <summary>
-    /// Releases all pooled CUDA streams, device buffers, PTX modules, and the shared CUDA context.
-    /// Safe to call multiple times; subsequent GPU calls will re-initialize CUDA cleanly.
-    /// </summary>
-    public static void ReleaseGpuResources() => CudaPlotContext.ReleaseGpuResources();
+    public static void ReleaseGpuResources() => GpuPlotContext.ReleaseGpuResources();
 
     #region Min-Max Decimation
 
@@ -44,7 +53,7 @@ public static unsafe class GpuPlotAccelerator
         Span<float> outY,
         GpuTarget target = GpuTarget.Auto)
     {
-        CudaPlotContext.ValidateTarget(target);
+        GpuPlotContext.ValidateTarget(target);
         if (targetPixelWidth <= 0) throw new ArgumentOutOfRangeException(nameof(targetPixelWidth));
         if (xValues.Length != yValues.Length) throw new ArgumentException("X and Y length mismatch");
 
@@ -66,25 +75,37 @@ public static unsafe class GpuPlotAccelerator
 
         float bucketSize = (float)totalPoints / targetPixelWidth;
 
-        if (target == GpuTarget.Nvidia)
+        switch (target)
         {
-            if (TryExecuteGpuMinMax(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints))
-                return targetPoints;
+            case GpuTarget.Nvidia:
+                if (TryExecuteCudaMinMax(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints))
+                    return targetPoints;
+                if (!IsNvidiaAvailable)
+                    throw new PlatformNotSupportedException("NVIDIA CUDA backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("NVIDIA CUDA execution failed for GpuPlotAccelerator.MinMaxDownsample.");
 
-            if (!IsNvidiaAvailable)
-            {
-                throw new PlatformNotSupportedException(
-                    "NVIDIA CUDA backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
-            }
+            case GpuTarget.Amd:
+                if (TryExecuteAmdMinMax(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints))
+                    return targetPoints;
+                if (!IsAmdAvailable)
+                    throw new PlatformNotSupportedException("AMD ROCm/HIP backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("AMD GPU execution failed for GpuPlotAccelerator.MinMaxDownsample.");
 
-            throw new InvalidOperationException(
-                "NVIDIA CUDA execution failed for GpuPlotAccelerator.MinMaxDownsample.");
-        }
+            case GpuTarget.Vulkan:
+                if (TryExecuteVulkanMinMax(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints, preferAmd: false))
+                    return targetPoints;
+                if (!IsVulkanAvailable)
+                    throw new PlatformNotSupportedException("Hardware Vulkan compute backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("Vulkan compute execution failed for GpuPlotAccelerator.MinMaxDownsample.");
 
-        if (target == GpuTarget.Auto && IsNvidiaAvailable && totalPoints >= 32768 &&
-            TryExecuteGpuMinMax(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints))
-        {
-            return targetPoints;
+            case GpuTarget.Auto when totalPoints >= 32768:
+                if (IsNvidiaAvailable && TryExecuteCudaMinMax(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints))
+                    return targetPoints;
+                if (IsAmdAvailable && TryExecuteAmdMinMax(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints))
+                    return targetPoints;
+                if (IsVulkanAvailable && TryExecuteVulkanMinMax(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints, preferAmd: false))
+                    return targetPoints;
+                break;
         }
 
         return MinMaxKernelsFallback(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints);
@@ -142,7 +163,7 @@ public static unsafe class GpuPlotAccelerator
         in CoordinateConverter converter,
         GpuTarget target = GpuTarget.Auto)
     {
-        CudaPlotContext.ValidateTarget(target);
+        GpuPlotContext.ValidateTarget(target);
         int n = xIn.Length;
         if (yIn.Length < n || xOut.Length < n || yOut.Length < n)
             throw new ArgumentException("Buffer lengths mismatch");
@@ -155,25 +176,37 @@ public static unsafe class GpuPlotAccelerator
         float dataLeft = converter.Dimensions.DataLeft;
         float dataBottom = converter.Dimensions.DataBottom;
 
-        if (target == GpuTarget.Nvidia)
+        switch (target)
         {
-            if (TryExecuteGpuTransformCoords(xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom))
-                return;
+            case GpuTarget.Nvidia:
+                if (TryExecuteCudaTransformCoords(xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom))
+                    return;
+                if (!IsNvidiaAvailable)
+                    throw new PlatformNotSupportedException("NVIDIA CUDA backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("NVIDIA CUDA execution failed for GpuPlotAccelerator.TransformCoordinates.");
 
-            if (!IsNvidiaAvailable)
-            {
-                throw new PlatformNotSupportedException(
-                    "NVIDIA CUDA backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
-            }
+            case GpuTarget.Amd:
+                if (TryExecuteAmdTransformCoords(xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom))
+                    return;
+                if (!IsAmdAvailable)
+                    throw new PlatformNotSupportedException("AMD ROCm/HIP backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("AMD GPU execution failed for GpuPlotAccelerator.TransformCoordinates.");
 
-            throw new InvalidOperationException(
-                "NVIDIA CUDA execution failed for GpuPlotAccelerator.TransformCoordinates.");
-        }
+            case GpuTarget.Vulkan:
+                if (TryExecuteVulkanTransformCoords(xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom, preferAmd: false))
+                    return;
+                if (!IsVulkanAvailable)
+                    throw new PlatformNotSupportedException("Hardware Vulkan compute backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("Vulkan compute execution failed for GpuPlotAccelerator.TransformCoordinates.");
 
-        if (target == GpuTarget.Auto && IsNvidiaAvailable && n >= 65536 &&
-            TryExecuteGpuTransformCoords(xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom))
-        {
-            return;
+            case GpuTarget.Auto when n >= 65536:
+                if (IsNvidiaAvailable && TryExecuteCudaTransformCoords(xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom))
+                    return;
+                if (IsAmdAvailable && TryExecuteAmdTransformCoords(xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom))
+                    return;
+                if (IsVulkanAvailable && TryExecuteVulkanTransformCoords(xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom, preferAmd: false))
+                    return;
+                break;
         }
 
         // SIMD AVX-512 / AVX2 CPU Fallback
@@ -252,7 +285,7 @@ public static unsafe class GpuPlotAccelerator
         Span<float> avgY,
         GpuTarget target = GpuTarget.Auto)
     {
-        CudaPlotContext.ValidateTarget(target);
+        GpuPlotContext.ValidateTarget(target);
         if (numBuckets <= 0) throw new ArgumentOutOfRangeException(nameof(numBuckets));
 
         int totalPoints = xIn.Length;
@@ -267,25 +300,37 @@ public static unsafe class GpuPlotAccelerator
 
         float bucketSize = (float)totalPoints / numBuckets;
 
-        if (target == GpuTarget.Nvidia)
+        switch (target)
         {
-            if (TryExecuteGpuBucketAvgs(xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize))
-                return;
+            case GpuTarget.Nvidia:
+                if (TryExecuteCudaBucketAvgs(xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize))
+                    return;
+                if (!IsNvidiaAvailable)
+                    throw new PlatformNotSupportedException("NVIDIA CUDA backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("NVIDIA CUDA execution failed for GpuPlotAccelerator.ComputeBucketAverages.");
 
-            if (!IsNvidiaAvailable)
-            {
-                throw new PlatformNotSupportedException(
-                    "NVIDIA CUDA backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
-            }
+            case GpuTarget.Amd:
+                if (TryExecuteAmdBucketAvgs(xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize))
+                    return;
+                if (!IsAmdAvailable)
+                    throw new PlatformNotSupportedException("AMD ROCm/HIP backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("AMD GPU execution failed for GpuPlotAccelerator.ComputeBucketAverages.");
 
-            throw new InvalidOperationException(
-                "NVIDIA CUDA execution failed for GpuPlotAccelerator.ComputeBucketAverages.");
-        }
+            case GpuTarget.Vulkan:
+                if (TryExecuteVulkanBucketAvgs(xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize, preferAmd: false))
+                    return;
+                if (!IsVulkanAvailable)
+                    throw new PlatformNotSupportedException("Hardware Vulkan compute backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("Vulkan compute execution failed for GpuPlotAccelerator.ComputeBucketAverages.");
 
-        if (target == GpuTarget.Auto && IsNvidiaAvailable && totalPoints >= 65536 &&
-            TryExecuteGpuBucketAvgs(xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize))
-        {
-            return;
+            case GpuTarget.Auto when totalPoints >= 65536:
+                if (IsNvidiaAvailable && TryExecuteCudaBucketAvgs(xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize))
+                    return;
+                if (IsAmdAvailable && TryExecuteAmdBucketAvgs(xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize))
+                    return;
+                if (IsVulkanAvailable && TryExecuteVulkanBucketAvgs(xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize, preferAmd: false))
+                    return;
+                break;
         }
 
         // SIMD AVX-512 / AVX2 CPU Fallback with double-precision widened accumulation
@@ -360,10 +405,10 @@ public static unsafe class GpuPlotAccelerator
 
     #endregion
 
-    #region CUDA Dispatch
+    #region NVIDIA CUDA Dispatch (Glacier.Gpu GpuBuffer<float> + DeviceSync)
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static bool TryExecuteGpuMinMax(
+    private static bool TryExecuteCudaMinMax(
         ReadOnlySpan<float> xValues,
         ReadOnlySpan<float> yValues,
         int targetPixelWidth,
@@ -373,83 +418,67 @@ public static unsafe class GpuPlotAccelerator
         int totalPoints,
         int targetPoints)
     {
-        if (!CudaPlotContext.TryEnterNvidiaExecutionReadLock())
+        if (!GpuPlotContext.TryEnterNvidiaExecutionReadLock())
             return false;
 
         try
         {
-            if (CudaPlotContext.MinMaxFn == IntPtr.Zero)
+            if (GpuPlotContext.MinMaxFn == IntPtr.Zero)
+                return false;
+            if (!GpuPlotContext.CheckCuda(CuDriver.CtxSetCurrent(GpuPlotContext.ContextHandle), "CtxSetCurrent"))
                 return false;
 
-            nuint bytesIn = CudaPlotContext.ComputeFloatBufferBytes(totalPoints);
-            nuint bytesOut = CudaPlotContext.ComputeFloatBufferBytes(targetPoints);
-
-            if (!CudaPlotContext.CheckCuda(CuDriver.CtxSetCurrent(CudaPlotContext.ContextHandle), "CtxSetCurrent"))
-                return false;
-
-            var slot = CudaPlotContext.RentSlot();
+            var slot = GpuPlotContext.RentCudaSlot();
             if (slot == null)
                 return false;
 
             bool poison = false;
             try
             {
-                if (!slot.EnsureBuffers(bytesIn, bytesIn, bytesOut, bytesOut))
+                if (!slot.EnsureBuffers(totalPoints, totalPoints, targetPoints, targetPoints))
                 {
                     poison = true;
                     return false;
                 }
 
-                fixed (float* pX = xValues, pY = yValues, pOutX = outX, pOutY = outY)
+                slot.B0!.CopyFromHost(xValues[..totalPoints], 0, slot.Stream);
+                slot.B1!.CopyFromHost(yValues[..totalPoints], 0, slot.Stream);
+
+                IntPtr dInX = slot.B0.DevicePointer;
+                IntPtr dInY = slot.B1.DevicePointer;
+                IntPtr dOutX = slot.B2!.DevicePointer;
+                IntPtr dOutY = slot.B3!.DevicePointer;
+
+                void** pArgs = stackalloc void*[7];
+                pArgs[0] = &dInX;
+                pArgs[1] = &dInY;
+                pArgs[2] = &dOutX;
+                pArgs[3] = &dOutY;
+                pArgs[4] = &totalPoints;
+                pArgs[5] = &targetPixelWidth;
+                pArgs[6] = &bucketSize;
+
+                uint blockSize = 256;
+                uint gridSize = (uint)(((long)targetPixelWidth + blockSize - 1) / blockSize);
+
+                if (!GpuPlotContext.CheckCuda(
+                    CuDriver.LaunchKernel(
+                        GpuPlotContext.MinMaxFn,
+                        gridSize, 1, 1,
+                        blockSize, 1, 1,
+                        0, slot.Stream,
+                        (IntPtr)pArgs,
+                        IntPtr.Zero),
+                    "LaunchKernel(plot_minmax_decimate_fp32)"))
                 {
-                    if (!CudaPlotContext.CheckCuda(CuDriver.MemcpyHtoDAsync(slot.D0, (IntPtr)pX, bytesIn, slot.Stream), "MemcpyHtoDAsync(X)") ||
-                        !CudaPlotContext.CheckCuda(CuDriver.MemcpyHtoDAsync(slot.D1, (IntPtr)pY, bytesIn, slot.Stream), "MemcpyHtoDAsync(Y)"))
-                    {
-                        poison = true;
-                        return false;
-                    }
-
-                    IntPtr dInX = slot.D0;
-                    IntPtr dInY = slot.D1;
-                    IntPtr dOutX = slot.D2;
-                    IntPtr dOutY = slot.D3;
-
-                    void** pArgs = stackalloc void*[7];
-                    pArgs[0] = &dInX;
-                    pArgs[1] = &dInY;
-                    pArgs[2] = &dOutX;
-                    pArgs[3] = &dOutY;
-                    pArgs[4] = &totalPoints;
-                    pArgs[5] = &targetPixelWidth;
-                    pArgs[6] = &bucketSize;
-
-                    uint blockSize = 256;
-                    uint gridSize = (uint)(((long)targetPixelWidth + blockSize - 1) / blockSize);
-
-                    if (!CudaPlotContext.CheckCuda(
-                        CuDriver.LaunchKernel(
-                            CudaPlotContext.MinMaxFn,
-                            gridSize, 1, 1,
-                            blockSize, 1, 1,
-                            0, slot.Stream,
-                            (IntPtr)pArgs,
-                            IntPtr.Zero),
-                        "LaunchKernel(plot_minmax_decimate_fp32)"))
-                    {
-                        poison = true;
-                        return false;
-                    }
-
-                    if (!CudaPlotContext.CheckCuda(CuDriver.MemcpyDtoHAsync((IntPtr)pOutX, slot.D2, bytesOut, slot.Stream), "MemcpyDtoHAsync(X)") ||
-                        !CudaPlotContext.CheckCuda(CuDriver.MemcpyDtoHAsync((IntPtr)pOutY, slot.D3, bytesOut, slot.Stream), "MemcpyDtoHAsync(Y)") ||
-                        !CudaPlotContext.CheckCuda(CuDriver.StreamSynchronize(slot.Stream), "StreamSynchronize(MinMax)"))
-                    {
-                        poison = true;
-                        return false;
-                    }
-
-                    return true;
+                    poison = true;
+                    return false;
                 }
+
+                slot.B2.CopyToHost(outX[..targetPoints], 0, slot.Stream);
+                slot.B3.CopyToHost(outY[..targetPoints], 0, slot.Stream);
+                DeviceSync.SynchronizeCuda(slot.Stream);
+                return true;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
@@ -459,17 +488,17 @@ public static unsafe class GpuPlotAccelerator
             }
             finally
             {
-                CudaPlotContext.ReturnSlot(slot, poison);
+                GpuPlotContext.ReturnCudaSlot(slot, poison);
             }
         }
         finally
         {
-            CudaPlotContext.ExitNvidiaExecutionReadLock();
+            GpuPlotContext.ExitNvidiaExecutionReadLock();
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static bool TryExecuteGpuTransformCoords(
+    private static bool TryExecuteCudaTransformCoords(
         ReadOnlySpan<float> xIn,
         ReadOnlySpan<float> yIn,
         Span<float> xOut,
@@ -482,86 +511,72 @@ public static unsafe class GpuPlotAccelerator
         float dataLeft,
         float dataBottom)
     {
-        if (!CudaPlotContext.TryEnterNvidiaExecutionReadLock())
+        if (!GpuPlotContext.TryEnterNvidiaExecutionReadLock())
             return false;
 
         try
         {
-            if (CudaPlotContext.TransformCoordsFn == IntPtr.Zero)
+            if (GpuPlotContext.TransformCoordsFn == IntPtr.Zero)
+                return false;
+            if (!GpuPlotContext.CheckCuda(CuDriver.CtxSetCurrent(GpuPlotContext.ContextHandle), "CtxSetCurrent"))
                 return false;
 
-            nuint bytes = CudaPlotContext.ComputeFloatBufferBytes(n);
-            if (!CudaPlotContext.CheckCuda(CuDriver.CtxSetCurrent(CudaPlotContext.ContextHandle), "CtxSetCurrent"))
-                return false;
-
-            var slot = CudaPlotContext.RentSlot();
+            var slot = GpuPlotContext.RentCudaSlot();
             if (slot == null)
                 return false;
 
             bool poison = false;
             try
             {
-                if (!slot.EnsureBuffers(bytes, bytes, bytes, bytes))
+                if (!slot.EnsureBuffers(n, n, n, n))
                 {
                     poison = true;
                     return false;
                 }
 
-                fixed (float* pXIn = xIn, pYIn = yIn, pXOut = xOut, pYOut = yOut)
+                slot.B0!.CopyFromHost(xIn[..n], 0, slot.Stream);
+                slot.B1!.CopyFromHost(yIn[..n], 0, slot.Stream);
+
+                IntPtr dInX = slot.B0.DevicePointer;
+                IntPtr dInY = slot.B1.DevicePointer;
+                IntPtr dOutX = slot.B2!.DevicePointer;
+                IntPtr dOutY = slot.B3!.DevicePointer;
+
+                void** pArgs = stackalloc void*[11];
+                pArgs[0] = &dInX;
+                pArgs[1] = &dInY;
+                pArgs[2] = &dOutX;
+                pArgs[3] = &dOutY;
+                pArgs[4] = &n;
+                pArgs[5] = &xMin;
+                pArgs[6] = &yMin;
+                pArgs[7] = &pxPerX;
+                pArgs[8] = &pxPerY;
+                pArgs[9] = &dataLeft;
+                pArgs[10] = &dataBottom;
+
+                uint blockSize = 256;
+                uint itemsPerBlock = blockSize * 4;
+                uint gridSize = (uint)(((long)n + itemsPerBlock - 1) / itemsPerBlock);
+
+                if (!GpuPlotContext.CheckCuda(
+                    CuDriver.LaunchKernel(
+                        GpuPlotContext.TransformCoordsFn,
+                        gridSize, 1, 1,
+                        blockSize, 1, 1,
+                        0, slot.Stream,
+                        (IntPtr)pArgs,
+                        IntPtr.Zero),
+                    "LaunchKernel(plot_transform_coords_fp32)"))
                 {
-                    if (!CudaPlotContext.CheckCuda(CuDriver.MemcpyHtoDAsync(slot.D0, (IntPtr)pXIn, bytes, slot.Stream), "MemcpyHtoDAsync(XIn)") ||
-                        !CudaPlotContext.CheckCuda(CuDriver.MemcpyHtoDAsync(slot.D1, (IntPtr)pYIn, bytes, slot.Stream), "MemcpyHtoDAsync(YIn)"))
-                    {
-                        poison = true;
-                        return false;
-                    }
-
-                    IntPtr dInX = slot.D0;
-                    IntPtr dInY = slot.D1;
-                    IntPtr dOutX = slot.D2;
-                    IntPtr dOutY = slot.D3;
-
-                    void** pArgs = stackalloc void*[11];
-                    pArgs[0] = &dInX;
-                    pArgs[1] = &dInY;
-                    pArgs[2] = &dOutX;
-                    pArgs[3] = &dOutY;
-                    pArgs[4] = &n;
-                    pArgs[5] = &xMin;
-                    pArgs[6] = &yMin;
-                    pArgs[7] = &pxPerX;
-                    pArgs[8] = &pxPerY;
-                    pArgs[9] = &dataLeft;
-                    pArgs[10] = &dataBottom;
-
-                    uint blockSize = 256;
-                    uint itemsPerBlock = blockSize * 4;
-                    uint gridSize = (uint)(((long)n + itemsPerBlock - 1) / itemsPerBlock);
-
-                    if (!CudaPlotContext.CheckCuda(
-                        CuDriver.LaunchKernel(
-                            CudaPlotContext.TransformCoordsFn,
-                            gridSize, 1, 1,
-                            blockSize, 1, 1,
-                            0, slot.Stream,
-                            (IntPtr)pArgs,
-                            IntPtr.Zero),
-                        "LaunchKernel(plot_transform_coords_fp32)"))
-                    {
-                        poison = true;
-                        return false;
-                    }
-
-                    if (!CudaPlotContext.CheckCuda(CuDriver.MemcpyDtoHAsync((IntPtr)pXOut, slot.D2, bytes, slot.Stream), "MemcpyDtoHAsync(XOut)") ||
-                        !CudaPlotContext.CheckCuda(CuDriver.MemcpyDtoHAsync((IntPtr)pYOut, slot.D3, bytes, slot.Stream), "MemcpyDtoHAsync(YOut)") ||
-                        !CudaPlotContext.CheckCuda(CuDriver.StreamSynchronize(slot.Stream), "StreamSynchronize(TransformCoords)"))
-                    {
-                        poison = true;
-                        return false;
-                    }
-
-                    return true;
+                    poison = true;
+                    return false;
                 }
+
+                slot.B2.CopyToHost(xOut[..n], 0, slot.Stream);
+                slot.B3.CopyToHost(yOut[..n], 0, slot.Stream);
+                DeviceSync.SynchronizeCuda(slot.Stream);
+                return true;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
@@ -571,17 +586,17 @@ public static unsafe class GpuPlotAccelerator
             }
             finally
             {
-                CudaPlotContext.ReturnSlot(slot, poison);
+                GpuPlotContext.ReturnCudaSlot(slot, poison);
             }
         }
         finally
         {
-            CudaPlotContext.ExitNvidiaExecutionReadLock();
+            GpuPlotContext.ExitNvidiaExecutionReadLock();
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static bool TryExecuteGpuBucketAvgs(
+    private static bool TryExecuteCudaBucketAvgs(
         ReadOnlySpan<float> xIn,
         ReadOnlySpan<float> yIn,
         int numBuckets,
@@ -590,83 +605,67 @@ public static unsafe class GpuPlotAccelerator
         int totalPoints,
         float bucketSize)
     {
-        if (!CudaPlotContext.TryEnterNvidiaExecutionReadLock())
+        if (!GpuPlotContext.TryEnterNvidiaExecutionReadLock())
             return false;
 
         try
         {
-            if (CudaPlotContext.BucketAvgsFn == IntPtr.Zero)
+            if (GpuPlotContext.BucketAvgsFn == IntPtr.Zero)
+                return false;
+            if (!GpuPlotContext.CheckCuda(CuDriver.CtxSetCurrent(GpuPlotContext.ContextHandle), "CtxSetCurrent"))
                 return false;
 
-            nuint bytesIn = CudaPlotContext.ComputeFloatBufferBytes(totalPoints);
-            nuint bytesOut = CudaPlotContext.ComputeFloatBufferBytes(numBuckets);
-
-            if (!CudaPlotContext.CheckCuda(CuDriver.CtxSetCurrent(CudaPlotContext.ContextHandle), "CtxSetCurrent"))
-                return false;
-
-            var slot = CudaPlotContext.RentSlot();
+            var slot = GpuPlotContext.RentCudaSlot();
             if (slot == null)
                 return false;
 
             bool poison = false;
             try
             {
-                if (!slot.EnsureBuffers(bytesIn, bytesIn, bytesOut, bytesOut))
+                if (!slot.EnsureBuffers(totalPoints, totalPoints, numBuckets, numBuckets))
                 {
                     poison = true;
                     return false;
                 }
 
-                fixed (float* pX = xIn, pY = yIn, pAvgX = avgX, pAvgY = avgY)
+                slot.B0!.CopyFromHost(xIn[..totalPoints], 0, slot.Stream);
+                slot.B1!.CopyFromHost(yIn[..totalPoints], 0, slot.Stream);
+
+                IntPtr dInX = slot.B0.DevicePointer;
+                IntPtr dInY = slot.B1.DevicePointer;
+                IntPtr dOutX = slot.B2!.DevicePointer;
+                IntPtr dOutY = slot.B3!.DevicePointer;
+
+                void** pArgs = stackalloc void*[7];
+                pArgs[0] = &dInX;
+                pArgs[1] = &dInY;
+                pArgs[2] = &dOutX;
+                pArgs[3] = &dOutY;
+                pArgs[4] = &totalPoints;
+                pArgs[5] = &numBuckets;
+                pArgs[6] = &bucketSize;
+
+                uint blockSize = 256;
+                uint gridSize = (uint)(((long)numBuckets + blockSize - 1) / blockSize);
+
+                if (!GpuPlotContext.CheckCuda(
+                    CuDriver.LaunchKernel(
+                        GpuPlotContext.BucketAvgsFn,
+                        gridSize, 1, 1,
+                        blockSize, 1, 1,
+                        0, slot.Stream,
+                        (IntPtr)pArgs,
+                        IntPtr.Zero),
+                    "LaunchKernel(plot_lttb_bucket_averages_fp32)"))
                 {
-                    if (!CudaPlotContext.CheckCuda(CuDriver.MemcpyHtoDAsync(slot.D0, (IntPtr)pX, bytesIn, slot.Stream), "MemcpyHtoDAsync(X)") ||
-                        !CudaPlotContext.CheckCuda(CuDriver.MemcpyHtoDAsync(slot.D1, (IntPtr)pY, bytesIn, slot.Stream), "MemcpyHtoDAsync(Y)"))
-                    {
-                        poison = true;
-                        return false;
-                    }
-
-                    IntPtr dInX = slot.D0;
-                    IntPtr dInY = slot.D1;
-                    IntPtr dOutX = slot.D2;
-                    IntPtr dOutY = slot.D3;
-
-                    void** pArgs = stackalloc void*[7];
-                    pArgs[0] = &dInX;
-                    pArgs[1] = &dInY;
-                    pArgs[2] = &dOutX;
-                    pArgs[3] = &dOutY;
-                    pArgs[4] = &totalPoints;
-                    pArgs[5] = &numBuckets;
-                    pArgs[6] = &bucketSize;
-
-                    uint blockSize = 256;
-                    uint gridSize = (uint)(((long)numBuckets + blockSize - 1) / blockSize);
-
-                    if (!CudaPlotContext.CheckCuda(
-                        CuDriver.LaunchKernel(
-                            CudaPlotContext.BucketAvgsFn,
-                            gridSize, 1, 1,
-                            blockSize, 1, 1,
-                            0, slot.Stream,
-                            (IntPtr)pArgs,
-                            IntPtr.Zero),
-                        "LaunchKernel(plot_lttb_bucket_averages_fp32)"))
-                    {
-                        poison = true;
-                        return false;
-                    }
-
-                    if (!CudaPlotContext.CheckCuda(CuDriver.MemcpyDtoHAsync((IntPtr)pAvgX, slot.D2, bytesOut, slot.Stream), "MemcpyDtoHAsync(AvgX)") ||
-                        !CudaPlotContext.CheckCuda(CuDriver.MemcpyDtoHAsync((IntPtr)pAvgY, slot.D3, bytesOut, slot.Stream), "MemcpyDtoHAsync(AvgY)") ||
-                        !CudaPlotContext.CheckCuda(CuDriver.StreamSynchronize(slot.Stream), "StreamSynchronize(BucketAvgs)"))
-                    {
-                        poison = true;
-                        return false;
-                    }
-
-                    return true;
+                    poison = true;
+                    return false;
                 }
+
+                slot.B2.CopyToHost(avgX[..numBuckets], 0, slot.Stream);
+                slot.B3.CopyToHost(avgY[..numBuckets], 0, slot.Stream);
+                DeviceSync.SynchronizeCuda(slot.Stream);
+                return true;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
@@ -676,12 +675,505 @@ public static unsafe class GpuPlotAccelerator
             }
             finally
             {
-                CudaPlotContext.ReturnSlot(slot, poison);
+                GpuPlotContext.ReturnCudaSlot(slot, poison);
             }
         }
         finally
         {
-            CudaPlotContext.ExitNvidiaExecutionReadLock();
+            GpuPlotContext.ExitNvidiaExecutionReadLock();
+        }
+    }
+
+    #endregion
+
+    #region AMD ROCm/HIP Dispatch (with AMD Vulkan Fallback)
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryExecuteAmdMinMax(
+        ReadOnlySpan<float> xValues,
+        ReadOnlySpan<float> yValues,
+        int targetPixelWidth,
+        Span<float> outX,
+        Span<float> outY,
+        float bucketSize,
+        int totalPoints,
+        int targetPoints)
+    {
+        if (GpuPlotContext.TryEnterHipExecutionReadLock(out AmdRdnaEngine? engine, out GpuBufferPool<float>? pool))
+        {
+            try
+            {
+                if (engine == null || pool == null || GpuPlotContext.HipMinMaxFn == IntPtr.Zero)
+                    return false;
+
+                var slot = GpuPlotContext.RentHipSlot();
+                if (slot == null)
+                    return false;
+
+                bool poison = false;
+                GpuBuffer<float>? bInX = null, bInY = null, bOutX = null, bOutY = null;
+                try
+                {
+                    bInX = pool.Rent(totalPoints);
+                    bInY = pool.Rent(totalPoints);
+                    bOutX = pool.Rent(targetPoints);
+                    bOutY = pool.Rent(targetPoints);
+
+                    bInX.CopyFromHost(xValues[..totalPoints], 0, slot.Stream);
+                    bInY.CopyFromHost(yValues[..totalPoints], 0, slot.Stream);
+
+                    IntPtr dInX = bInX.DevicePointer;
+                    IntPtr dInY = bInY.DevicePointer;
+                    IntPtr dOutX = bOutX.DevicePointer;
+                    IntPtr dOutY = bOutY.DevicePointer;
+
+                    Span<IntPtr> kParams = stackalloc IntPtr[7];
+                    kParams[0] = (IntPtr)(&dInX);
+                    kParams[1] = (IntPtr)(&dInY);
+                    kParams[2] = (IntPtr)(&dOutX);
+                    kParams[3] = (IntPtr)(&dOutY);
+                    kParams[4] = (IntPtr)(&totalPoints);
+                    kParams[5] = (IntPtr)(&targetPixelWidth);
+                    kParams[6] = (IntPtr)(&bucketSize);
+
+                    uint blockSize = 256;
+                    uint gridSize = (uint)(((long)targetPixelWidth + blockSize - 1) / blockSize);
+                    engine.LaunchKernel(GpuPlotContext.HipMinMaxFn, gridSize, 1, 1, blockSize, 1, 1, 0, slot.Stream, kParams);
+
+                    bOutX.CopyToHost(outX[..targetPoints], 0, slot.Stream);
+                    bOutY.CopyToHost(outY[..targetPoints], 0, slot.Stream);
+                    DeviceSync.SynchronizeHip(slot.Stream, engine.DeviceOrdinal);
+                    return true;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    poison = true;
+                    Trace.TraceWarning($"Glacier.Plot HIP MinMax execution failed: {ex.GetType().Name}: {ex.Message}");
+                    return false;
+                }
+                finally
+                {
+                    pool.Return(bInX);
+                    pool.Return(bInY);
+                    pool.Return(bOutX);
+                    pool.Return(bOutY);
+                    GpuPlotContext.ReturnHipSlot(slot, poison);
+                }
+            }
+            finally
+            {
+                GpuPlotContext.ExitHipExecutionReadLock();
+            }
+        }
+
+        return TryExecuteVulkanMinMax(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints, preferAmd: true);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryExecuteAmdTransformCoords(
+        ReadOnlySpan<float> xIn,
+        ReadOnlySpan<float> yIn,
+        Span<float> xOut,
+        Span<float> yOut,
+        int n,
+        float xMin,
+        float yMin,
+        float pxPerX,
+        float pxPerY,
+        float dataLeft,
+        float dataBottom)
+    {
+        if (GpuPlotContext.TryEnterHipExecutionReadLock(out AmdRdnaEngine? engine, out GpuBufferPool<float>? pool))
+        {
+            try
+            {
+                if (engine == null || pool == null || GpuPlotContext.HipTransformCoordsFn == IntPtr.Zero)
+                    return false;
+
+                var slot = GpuPlotContext.RentHipSlot();
+                if (slot == null)
+                    return false;
+
+                bool poison = false;
+                GpuBuffer<float>? bInX = null, bInY = null, bOutX = null, bOutY = null;
+                try
+                {
+                    bInX = pool.Rent(n);
+                    bInY = pool.Rent(n);
+                    bOutX = pool.Rent(n);
+                    bOutY = pool.Rent(n);
+
+                    bInX.CopyFromHost(xIn[..n], 0, slot.Stream);
+                    bInY.CopyFromHost(yIn[..n], 0, slot.Stream);
+
+                    IntPtr dInX = bInX.DevicePointer;
+                    IntPtr dInY = bInY.DevicePointer;
+                    IntPtr dOutX = bOutX.DevicePointer;
+                    IntPtr dOutY = bOutY.DevicePointer;
+
+                    Span<IntPtr> kParams = stackalloc IntPtr[11];
+                    kParams[0] = (IntPtr)(&dInX);
+                    kParams[1] = (IntPtr)(&dInY);
+                    kParams[2] = (IntPtr)(&dOutX);
+                    kParams[3] = (IntPtr)(&dOutY);
+                    kParams[4] = (IntPtr)(&n);
+                    kParams[5] = (IntPtr)(&xMin);
+                    kParams[6] = (IntPtr)(&yMin);
+                    kParams[7] = (IntPtr)(&pxPerX);
+                    kParams[8] = (IntPtr)(&pxPerY);
+                    kParams[9] = (IntPtr)(&dataLeft);
+                    kParams[10] = (IntPtr)(&dataBottom);
+
+                    uint blockSize = 256;
+                    uint itemsPerBlock = blockSize * 4;
+                    uint gridSize = (uint)(((long)n + itemsPerBlock - 1) / itemsPerBlock);
+                    engine.LaunchKernel(GpuPlotContext.HipTransformCoordsFn, gridSize, 1, 1, blockSize, 1, 1, 0, slot.Stream, kParams);
+
+                    bOutX.CopyToHost(xOut[..n], 0, slot.Stream);
+                    bOutY.CopyToHost(yOut[..n], 0, slot.Stream);
+                    DeviceSync.SynchronizeHip(slot.Stream, engine.DeviceOrdinal);
+                    return true;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    poison = true;
+                    Trace.TraceWarning($"Glacier.Plot HIP TransformCoordinates execution failed: {ex.GetType().Name}: {ex.Message}");
+                    return false;
+                }
+                finally
+                {
+                    pool.Return(bInX);
+                    pool.Return(bInY);
+                    pool.Return(bOutX);
+                    pool.Return(bOutY);
+                    GpuPlotContext.ReturnHipSlot(slot, poison);
+                }
+            }
+            finally
+            {
+                GpuPlotContext.ExitHipExecutionReadLock();
+            }
+        }
+
+        return TryExecuteVulkanTransformCoords(xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom, preferAmd: true);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryExecuteAmdBucketAvgs(
+        ReadOnlySpan<float> xIn,
+        ReadOnlySpan<float> yIn,
+        int numBuckets,
+        Span<float> avgX,
+        Span<float> avgY,
+        int totalPoints,
+        float bucketSize)
+    {
+        if (GpuPlotContext.TryEnterHipExecutionReadLock(out AmdRdnaEngine? engine, out GpuBufferPool<float>? pool))
+        {
+            try
+            {
+                if (engine == null || pool == null || GpuPlotContext.HipBucketAvgsFn == IntPtr.Zero)
+                    return false;
+
+                var slot = GpuPlotContext.RentHipSlot();
+                if (slot == null)
+                    return false;
+
+                bool poison = false;
+                GpuBuffer<float>? bInX = null, bInY = null, bOutX = null, bOutY = null;
+                try
+                {
+                    bInX = pool.Rent(totalPoints);
+                    bInY = pool.Rent(totalPoints);
+                    bOutX = pool.Rent(numBuckets);
+                    bOutY = pool.Rent(numBuckets);
+
+                    bInX.CopyFromHost(xIn[..totalPoints], 0, slot.Stream);
+                    bInY.CopyFromHost(yIn[..totalPoints], 0, slot.Stream);
+
+                    IntPtr dInX = bInX.DevicePointer;
+                    IntPtr dInY = bInY.DevicePointer;
+                    IntPtr dOutX = bOutX.DevicePointer;
+                    IntPtr dOutY = bOutY.DevicePointer;
+
+                    Span<IntPtr> kParams = stackalloc IntPtr[7];
+                    kParams[0] = (IntPtr)(&dInX);
+                    kParams[1] = (IntPtr)(&dInY);
+                    kParams[2] = (IntPtr)(&dOutX);
+                    kParams[3] = (IntPtr)(&dOutY);
+                    kParams[4] = (IntPtr)(&totalPoints);
+                    kParams[5] = (IntPtr)(&numBuckets);
+                    kParams[6] = (IntPtr)(&bucketSize);
+
+                    uint blockSize = 256;
+                    uint gridSize = (uint)(((long)numBuckets + blockSize - 1) / blockSize);
+                    engine.LaunchKernel(GpuPlotContext.HipBucketAvgsFn, gridSize, 1, 1, blockSize, 1, 1, 0, slot.Stream, kParams);
+
+                    bOutX.CopyToHost(avgX[..numBuckets], 0, slot.Stream);
+                    bOutY.CopyToHost(avgY[..numBuckets], 0, slot.Stream);
+                    DeviceSync.SynchronizeHip(slot.Stream, engine.DeviceOrdinal);
+                    return true;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    poison = true;
+                    Trace.TraceWarning($"Glacier.Plot HIP ComputeBucketAverages execution failed: {ex.GetType().Name}: {ex.Message}");
+                    return false;
+                }
+                finally
+                {
+                    pool.Return(bInX);
+                    pool.Return(bInY);
+                    pool.Return(bOutX);
+                    pool.Return(bOutY);
+                    GpuPlotContext.ReturnHipSlot(slot, poison);
+                }
+            }
+            finally
+            {
+                GpuPlotContext.ExitHipExecutionReadLock();
+            }
+        }
+
+        return TryExecuteVulkanBucketAvgs(xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize, preferAmd: true);
+    }
+
+    #endregion
+
+    #region Universal Vulkan 1.1-1.3+ Compute Dispatch
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryExecuteVulkanMinMax(
+        ReadOnlySpan<float> xValues,
+        ReadOnlySpan<float> yValues,
+        int targetPixelWidth,
+        Span<float> outX,
+        Span<float> outY,
+        float bucketSize,
+        int totalPoints,
+        int targetPoints,
+        bool preferAmd)
+    {
+        if (!GpuPlotContext.TryEnterVulkanExecutionReadLock(preferAmd, out GpuPlotContext.VulkanBackendState? state) || state == null)
+            return false;
+
+        try
+        {
+            if (GpuPlotContext.IsSimulatedExecutionFailure)
+                return false;
+
+            GpuBuffer<float>? bInX = null, bInY = null, bOutX = null, bOutY = null;
+            try
+            {
+                bInX = state.BufferPool.Rent(totalPoints);
+                bInY = state.BufferPool.Rent(totalPoints);
+                bOutX = state.BufferPool.Rent(targetPoints);
+                bOutY = state.BufferPool.Rent(targetPoints);
+
+                bInX.CopyFromHost(xValues[..totalPoints], 0);
+                bInY.CopyFromHost(yValues[..totalPoints], 0);
+
+                var pc = new GpuPlotContext.VulkanMinMaxPushConstants
+                {
+                    TotalPoints = totalPoints,
+                    TargetPixelWidth = targetPixelWidth,
+                    BucketSize = bucketSize
+                };
+                ReadOnlySpan<byte> pcBytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref pc, 1));
+                uint gridSize = (uint)(((long)targetPixelWidth + 255) / 256);
+
+                lock (state.DispatchLock)
+                {
+                    Span<VulkanDeviceBuffer> bufs =
+                    [
+                        (VulkanDeviceBuffer)bInX.UnderlyingResource!,
+                        (VulkanDeviceBuffer)bInY.UnderlyingResource!,
+                        (VulkanDeviceBuffer)bOutX.UnderlyingResource!,
+                        (VulkanDeviceBuffer)bOutY.UnderlyingResource!
+                    ];
+                    state.Engine.DispatchCompute(state.PipeMinMax, bufs, gridSize, 1, 1, pcBytes);
+                    DeviceSync.SynchronizeVulkan(state.Engine);
+                }
+
+                bOutX.CopyToHost(outX[..targetPoints], 0);
+                bOutY.CopyToHost(outY[..targetPoints], 0);
+                return true;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Trace.TraceWarning($"Glacier.Plot Vulkan MinMax execution failed: {ex.GetType().Name}: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                state.BufferPool.Return(bInX);
+                state.BufferPool.Return(bInY);
+                state.BufferPool.Return(bOutX);
+                state.BufferPool.Return(bOutY);
+            }
+        }
+        finally
+        {
+            GpuPlotContext.ExitVulkanExecutionReadLock();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryExecuteVulkanTransformCoords(
+        ReadOnlySpan<float> xIn,
+        ReadOnlySpan<float> yIn,
+        Span<float> xOut,
+        Span<float> yOut,
+        int n,
+        float xMin,
+        float yMin,
+        float pxPerX,
+        float pxPerY,
+        float dataLeft,
+        float dataBottom,
+        bool preferAmd)
+    {
+        if (!GpuPlotContext.TryEnterVulkanExecutionReadLock(preferAmd, out GpuPlotContext.VulkanBackendState? state) || state == null)
+            return false;
+
+        try
+        {
+            if (GpuPlotContext.IsSimulatedExecutionFailure)
+                return false;
+
+            GpuBuffer<float>? bInX = null, bInY = null, bOutX = null, bOutY = null;
+            try
+            {
+                bInX = state.BufferPool.Rent(n);
+                bInY = state.BufferPool.Rent(n);
+                bOutX = state.BufferPool.Rent(n);
+                bOutY = state.BufferPool.Rent(n);
+
+                bInX.CopyFromHost(xIn[..n], 0);
+                bInY.CopyFromHost(yIn[..n], 0);
+
+                var pc = new GpuPlotContext.VulkanTransformPushConstants
+                {
+                    N = n,
+                    XMin = xMin,
+                    YMin = yMin,
+                    PxPerX = pxPerX,
+                    PxPerY = pxPerY,
+                    DataLeft = dataLeft,
+                    DataBottom = dataBottom
+                };
+                ReadOnlySpan<byte> pcBytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref pc, 1));
+                uint itemsPerBlock = 256u * 4u;
+                uint gridSize = (uint)(((long)n + itemsPerBlock - 1) / itemsPerBlock);
+
+                lock (state.DispatchLock)
+                {
+                    Span<VulkanDeviceBuffer> bufs =
+                    [
+                        (VulkanDeviceBuffer)bInX.UnderlyingResource!,
+                        (VulkanDeviceBuffer)bInY.UnderlyingResource!,
+                        (VulkanDeviceBuffer)bOutX.UnderlyingResource!,
+                        (VulkanDeviceBuffer)bOutY.UnderlyingResource!
+                    ];
+                    state.Engine.DispatchCompute(state.PipeTransform, bufs, gridSize, 1, 1, pcBytes);
+                    DeviceSync.SynchronizeVulkan(state.Engine);
+                }
+
+                bOutX.CopyToHost(xOut[..n], 0);
+                bOutY.CopyToHost(yOut[..n], 0);
+                return true;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Trace.TraceWarning($"Glacier.Plot Vulkan TransformCoordinates execution failed: {ex.GetType().Name}: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                state.BufferPool.Return(bInX);
+                state.BufferPool.Return(bInY);
+                state.BufferPool.Return(bOutX);
+                state.BufferPool.Return(bOutY);
+            }
+        }
+        finally
+        {
+            GpuPlotContext.ExitVulkanExecutionReadLock();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryExecuteVulkanBucketAvgs(
+        ReadOnlySpan<float> xIn,
+        ReadOnlySpan<float> yIn,
+        int numBuckets,
+        Span<float> avgX,
+        Span<float> avgY,
+        int totalPoints,
+        float bucketSize,
+        bool preferAmd)
+    {
+        if (!GpuPlotContext.TryEnterVulkanExecutionReadLock(preferAmd, out GpuPlotContext.VulkanBackendState? state) || state == null)
+            return false;
+
+        try
+        {
+            if (GpuPlotContext.IsSimulatedExecutionFailure)
+                return false;
+
+            GpuBuffer<float>? bInX = null, bInY = null, bOutX = null, bOutY = null;
+            try
+            {
+                bInX = state.BufferPool.Rent(totalPoints);
+                bInY = state.BufferPool.Rent(totalPoints);
+                bOutX = state.BufferPool.Rent(numBuckets);
+                bOutY = state.BufferPool.Rent(numBuckets);
+
+                bInX.CopyFromHost(xIn[..totalPoints], 0);
+                bInY.CopyFromHost(yIn[..totalPoints], 0);
+
+                var pc = new GpuPlotContext.VulkanBucketAvgsPushConstants
+                {
+                    TotalPoints = totalPoints,
+                    NumBuckets = numBuckets,
+                    BucketSize = bucketSize
+                };
+                ReadOnlySpan<byte> pcBytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref pc, 1));
+                uint gridSize = (uint)(((long)numBuckets + 255) / 256);
+
+                lock (state.DispatchLock)
+                {
+                    Span<VulkanDeviceBuffer> bufs =
+                    [
+                        (VulkanDeviceBuffer)bInX.UnderlyingResource!,
+                        (VulkanDeviceBuffer)bInY.UnderlyingResource!,
+                        (VulkanDeviceBuffer)bOutX.UnderlyingResource!,
+                        (VulkanDeviceBuffer)bOutY.UnderlyingResource!
+                    ];
+                    state.Engine.DispatchCompute(state.PipeBucketAvgs, bufs, gridSize, 1, 1, pcBytes);
+                    DeviceSync.SynchronizeVulkan(state.Engine);
+                }
+
+                bOutX.CopyToHost(avgX[..numBuckets], 0);
+                bOutY.CopyToHost(avgY[..numBuckets], 0);
+                return true;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Trace.TraceWarning($"Glacier.Plot Vulkan ComputeBucketAverages execution failed: {ex.GetType().Name}: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                state.BufferPool.Return(bInX);
+                state.BufferPool.Return(bInY);
+                state.BufferPool.Return(bOutX);
+                state.BufferPool.Return(bOutY);
+            }
+        }
+        finally
+        {
+            GpuPlotContext.ExitVulkanExecutionReadLock();
         }
     }
 

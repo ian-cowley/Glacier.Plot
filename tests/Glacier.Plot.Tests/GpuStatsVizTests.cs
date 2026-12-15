@@ -16,23 +16,70 @@ public class GpuStatsVizTests
     {
         bool nvidia = GpuStatsAccelerator.IsNvidiaAvailable;
         bool amd = GpuStatsAccelerator.IsAmdAvailable;
+        bool vulkan = GpuStatsAccelerator.IsVulkanAvailable;
         bool any = GpuStatsAccelerator.IsGpuAvailable;
-        Assert.False(amd);
-        Assert.Equal(nvidia, any);
+        Assert.Equal(nvidia || amd || vulkan, any);
     }
 
     [Fact]
-    public void GpuTarget_Amd_ThrowsPlatformNotSupportedException()
+    public void GpuTarget_ExplicitTargets_RespectAvailabilityAndHonestExceptions()
     {
-        float[] samples = [1f, 2f, 3f, 4f];
-        float[] grid = [1f, 2f, 3f];
-        float[] out1D = new float[3];
-        float[] out2D = new float[9];
+        float[] samples = new float[512];
+        for (int i = 0; i < samples.Length; i++)
+            samples[i] = MathF.Sin(i * 0.07f) * 3f;
+        float[] grid = [-3f, -2f, -1f, 0f, 1f, 2f, 3f];
+        float[] cpu1D = new float[grid.Length];
+        float[] cpu2D = new float[grid.Length * grid.Length];
+        float[] gpu1D = new float[grid.Length];
+        float[] gpu2D = new float[grid.Length * grid.Length];
 
-        Assert.Throws<PlatformNotSupportedException>(() =>
-            GpuStatsAccelerator.EvaluateKde(samples, grid, 0.5f, out1D, GpuTarget.Amd));
-        Assert.Throws<PlatformNotSupportedException>(() =>
-            GpuStatsAccelerator.EvaluateKde2D(samples, samples, grid, grid, 0.5f, 0.5f, out2D, GpuTarget.Amd));
+        GpuStatsAccelerator.EvaluateKde(samples, grid, 0.5f, cpu1D, GpuTarget.Cpu);
+        GpuStatsAccelerator.EvaluateKde2D(samples, samples, grid, grid, 0.5f, 0.5f, cpu2D, GpuTarget.Cpu);
+
+        if (GpuStatsAccelerator.IsAmdAvailable)
+        {
+            GpuStatsAccelerator.EvaluateKde(samples, grid, 0.5f, gpu1D, GpuTarget.Amd);
+            GpuStatsAccelerator.EvaluateKde2D(samples, samples, grid, grid, 0.5f, 0.5f, gpu2D, GpuTarget.Amd);
+            for (int i = 0; i < cpu1D.Length; i++)
+                Assert.Equal(cpu1D[i], gpu1D[i], 3);
+            for (int i = 0; i < cpu2D.Length; i++)
+                Assert.Equal(cpu2D[i], gpu2D[i], 3);
+        }
+
+        if (GpuStatsAccelerator.IsVulkanAvailable)
+        {
+            GpuStatsAccelerator.EvaluateKde(samples, grid, 0.5f, gpu1D, GpuTarget.Vulkan);
+            GpuStatsAccelerator.EvaluateKde2D(samples, samples, grid, grid, 0.5f, 0.5f, gpu2D, GpuTarget.Vulkan);
+            for (int i = 0; i < cpu1D.Length; i++)
+                Assert.Equal(cpu1D[i], gpu1D[i], 3);
+            for (int i = 0; i < cpu2D.Length; i++)
+                Assert.Equal(cpu2D[i], gpu2D[i], 3);
+        }
+
+        using (GpuPlotContext.BeginTestAmdUnavailableScope())
+        {
+            Assert.Throws<PlatformNotSupportedException>(() =>
+                GpuStatsAccelerator.EvaluateKde(samples, grid, 0.5f, gpu1D, GpuTarget.Amd));
+            Assert.Throws<PlatformNotSupportedException>(() =>
+                GpuStatsAccelerator.EvaluateKde2D(samples, samples, grid, grid, 0.5f, 0.5f, gpu2D, GpuTarget.Amd));
+        }
+
+        using (GpuPlotContext.BeginTestVulkanUnavailableScope())
+        {
+            Assert.Throws<PlatformNotSupportedException>(() =>
+                GpuStatsAccelerator.EvaluateKde(samples, grid, 0.5f, gpu1D, GpuTarget.Vulkan));
+            Assert.Throws<PlatformNotSupportedException>(() =>
+                GpuStatsAccelerator.EvaluateKde2D(samples, samples, grid, grid, 0.5f, 0.5f, gpu2D, GpuTarget.Vulkan));
+        }
+
+        if (GpuStatsAccelerator.IsVulkanAvailable)
+        {
+            using (GpuPlotContext.BeginTestExecutionFailureScope())
+            {
+                Assert.Throws<InvalidOperationException>(() =>
+                    GpuStatsAccelerator.EvaluateKde(samples, grid, 0.5f, gpu1D, GpuTarget.Vulkan));
+            }
+        }
     }
 
     [Fact]
@@ -170,7 +217,13 @@ public class GpuStatsVizTests
         using (CudaPlotContext.BeginTestNvidiaUnavailableScope())
         {
             Assert.False(GpuStatsAccelerator.IsNvidiaAvailable);
-            Assert.False(GpuStatsAccelerator.IsGpuAvailable);
+            Assert.Equal(GpuStatsAccelerator.IsAmdAvailable || GpuStatsAccelerator.IsVulkanAvailable, GpuStatsAccelerator.IsGpuAvailable);
+
+            using (GpuPlotContext.BeginTestAmdUnavailableScope())
+            using (GpuPlotContext.BeginTestVulkanUnavailableScope())
+            {
+                Assert.False(GpuStatsAccelerator.IsGpuAvailable);
+            }
 
             Assert.Throws<PlatformNotSupportedException>(() =>
                 GpuStatsAccelerator.EvaluateKde(samples, grid, 0.5f, out1D, GpuTarget.Nvidia));

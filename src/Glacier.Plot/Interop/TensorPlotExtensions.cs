@@ -31,4 +31,41 @@ public static class TensorPlotExtensions
         int cols = matrix.Shape[1];
         return fig.PlotHeatmap(matrix.AsSpan(), rows, cols, map);
     }
+
+    public static ContourPlot PlotContour(
+        this Figure fig,
+        Tensor<float> matrix,
+        int levelCount = 10,
+        ColorMap map = ColorMap.Viridis,
+        float xMin = 0f,
+        float xMax = float.NaN,
+        float yMin = 0f,
+        float yMax = float.NaN,
+        string? label = null)
+    {
+        if (matrix.Rank != 2)
+            throw new ArgumentException($"Contour plot requires a 2D rank-2 tensor, but got rank {matrix.Rank}.");
+
+        int rows = matrix.Shape[0];
+        int cols = matrix.Shape[1];
+        return fig.PlotContour(matrix.AsSpan(), rows, cols, levelCount, map, xMin, xMax, yMin, yMax, label);
+    }
+
+    public static Surface3DPlot PlotSurface3D(
+        this Figure fig,
+        Tensor<float> matrix,
+        ColorMap map = ColorMap.Viridis,
+        float xMin = 0f,
+        float xMax = float.NaN,
+        float yMin = 0f,
+        float yMax = float.NaN,
+        string? label = null)
+    {
+        if (matrix.Rank != 2)
+            throw new ArgumentException($"3D surface plot requires a 2D rank-2 tensor, but got rank {matrix.Rank}.");
+
+        int rows = matrix.Shape[0];
+        int cols = matrix.Shape[1];
+        return fig.PlotSurface3D(matrix.AsSpan(), rows, cols, map, xMin, xMax, yMin, yMax, label);
+    }
 }
