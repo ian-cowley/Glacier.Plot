@@ -2,6 +2,7 @@ namespace Glacier.Plot.Core;
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 
 public readonly record struct Tick(double Value, string Label);
 
@@ -20,12 +21,13 @@ public static class TickGenerator
     internal static void Generate(double min, double max, int approximateTicks, List<Tick> destination)
     {
         destination.Clear();
-        if (double.IsNaN(min) || double.IsNaN(max) || min >= max || approximateTicks <= 1)
+        if (!double.IsFinite(min) || !double.IsFinite(max) || min >= max || approximateTicks <= 1)
             return;
 
         double span = max - min;
+        if (!double.IsFinite(span) || span <= 0) return;
         double rawStep = span / approximateTicks;
-        if (rawStep <= 0) return;
+        if (!double.IsFinite(rawStep) || rawStep <= 0) return;
 
         double power = Math.Pow(10, Math.Floor(Math.Log10(rawStep)));
         double fraction = rawStep / power;
@@ -36,12 +38,23 @@ public static class TickGenerator
         else if (fraction < 7.0) step = 5.0 * power;
         else step = 10.0 * power;
 
-        double firstTick = Math.Ceiling(min / step) * step;
-        int decimals = Math.Max(0, (int)Math.Ceiling(-Math.Log10(step)));
-        double maxAbs = Math.Max(Math.Abs(min), Math.Abs(max));
+        if (!double.IsFinite(step) || step <= 0) return;
 
-        for (double t = firstTick; t <= max + step * 0.0001; t += step)
+        double firstTick = Math.Ceiling(min / step) * step;
+        if (!double.IsFinite(firstTick)) return;
+        int decimals = Math.Clamp((int)Math.Ceiling(-Math.Log10(step)), 0, 15);
+        double maxAbs = Math.Max(Math.Abs(min), Math.Abs(max));
+        int maxTicks = Math.Max(approximateTicks * 4, 1000);
+        double limit = max + step * 0.0001;
+        double prevT = double.NegativeInfinity;
+
+        for (int i = 0; i < maxTicks; i++)
         {
+            double t = firstTick + i * step;
+            if (!double.IsFinite(t) || t > limit || (i > 0 && t <= prevT))
+                break;
+            prevT = t;
+
             // Avoid -0.0
             if (Math.Abs(t) < step * 0.0001) t = 0.0;
 
@@ -53,8 +66,8 @@ public static class TickGenerator
     private static string FormatTick(double val, int decimals, double maxAbs)
     {
         if (maxAbs >= 1e6 || (maxAbs > 0 && maxAbs <= 1e-4))
-            return val.ToString("0.##e+0");
+            return val.ToString("0.##e+0", CultureInfo.InvariantCulture);
 
-        return val.ToString($"F{decimals}");
+        return val.ToString($"F{decimals}", CultureInfo.InvariantCulture);
     }
 }

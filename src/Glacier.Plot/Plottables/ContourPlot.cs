@@ -80,16 +80,28 @@ public sealed class ContourPlot : IPlottable, IDisposable
         _levels = explicitLevels.ToArray();
         _bgPixels = new Rgba32[expectedLen];
 
-        float min = _data[0], max = _data[0];
-        for (int i = 1; i < _data.Length; i++)
-        {
-            float v = _data[i];
-            if (v < min) min = v;
-            if (v > max) max = v;
-        }
+        var (min, max) = ComputeFiniteMinMax(_data);
         if (max == min) max += 1f;
         _minVal = min;
         _maxVal = max;
+    }
+
+    private static (float Min, float Max) ComputeFiniteMinMax(ReadOnlySpan<float> data)
+    {
+        float min = float.PositiveInfinity;
+        float max = float.NegativeInfinity;
+        bool found = false;
+        for (int i = 0; i < data.Length; i++)
+        {
+            float v = data[i];
+            if (float.IsFinite(v))
+            {
+                if (v < min) min = v;
+                if (v > max) max = v;
+                found = true;
+            }
+        }
+        return found ? (min, max) : (0f, 0f);
     }
 
     private static float[] BuildUniformLevels(ReadOnlySpan<float> flatData, int levelCount)
@@ -97,19 +109,17 @@ public sealed class ContourPlot : IPlottable, IDisposable
         if (levelCount <= 0) throw new ArgumentOutOfRangeException(nameof(levelCount));
         if (flatData.IsEmpty) return Array.Empty<float>();
 
-        float min = flatData[0], max = flatData[0];
-        for (int i = 1; i < flatData.Length; i++)
-        {
-            if (flatData[i] < min) min = flatData[i];
-            if (flatData[i] > max) max = flatData[i];
-        }
+        var (min, max) = ComputeFiniteMinMax(flatData);
         if (max == min) return [min];
+
+        double span = (double)max - (double)min;
+        if (!double.IsFinite(span) || span <= 0.0) return [min];
 
         float[] levels = new float[levelCount];
         for (int i = 0; i < levelCount; i++)
         {
-            float t = (i + 1f) / (levelCount + 1f);
-            levels[i] = min + t * (max - min);
+            double t = (i + 1.0) / (levelCount + 1.0);
+            levels[i] = (float)(min + t * span);
         }
         return levels;
     }

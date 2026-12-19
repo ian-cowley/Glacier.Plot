@@ -39,7 +39,13 @@ public static unsafe class MinMaxKernels
         int totalPoints = xValues.Length;
         if (totalPoints == 0) return 0;
 
-        int targetPoints = targetPixelWidth * 2;
+        int targetPoints = checked(targetPixelWidth * 2);
+        int required = Math.Min(totalPoints, targetPoints);
+        if (outX.Length < required)
+            throw new ArgumentException($"outX span length ({outX.Length}) is smaller than required ({required}).", nameof(outX));
+        if (outY.Length < required)
+            throw new ArgumentException($"outY span length ({outY.Length}) is smaller than required ({required}).", nameof(outY));
+
         if (totalPoints <= targetPoints)
         {
             xValues.CopyTo(outX[..totalPoints]);
@@ -102,7 +108,13 @@ public static unsafe class MinMaxKernels
         int totalPoints = yValues.Length;
         if (totalPoints == 0) return 0;
 
-        int targetPoints = targetPixelWidth * 2;
+        int targetPoints = checked(targetPixelWidth * 2);
+        int required = Math.Min(totalPoints, targetPoints);
+        if (outX.Length < required)
+            throw new ArgumentException($"outX span length ({outX.Length}) is smaller than required ({required}).", nameof(outX));
+        if (outY.Length < required)
+            throw new ArgumentException($"outY span length ({outY.Length}) is smaller than required ({required}).", nameof(outY));
+
         if (totalPoints <= targetPoints)
         {
             for (int i = 0; i < totalPoints; i++)
