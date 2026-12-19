@@ -47,7 +47,20 @@ public sealed unsafe class StreamingLinePlot : IHitTestablePlottable, IVersionNo
     private PaddedCursor _consumer;
     private readonly VectorPath _path = new();
     private int _disposed;
+    private int _activeOps;
     private Action? _onChanged;
+
+    private void EnterOp()
+    {
+        Interlocked.Increment(ref _activeOps);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            Interlocked.Decrement(ref _activeOps);
+            throw new ObjectDisposedException(nameof(StreamingLinePlot));
+        }
+    }
+
+    private void ExitOp() => Interlocked.Decrement(ref _activeOps);
 
     void IVersionNotifyingPlottable.AttachVersionNotifier(Action? onChanged) => _onChanged = onChanged;
 
@@ -73,153 +86,180 @@ public sealed unsafe class StreamingLinePlot : IHitTestablePlottable, IVersionNo
 
     public void Append(float value)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        EnterOp();
+        try
+        {
+            long seq = _producer.WriteSeq;
+            Volatile.Write(ref _producer.WriteSeq, seq + 1);
+            Thread.MemoryBarrier();
 
-        long seq = _producer.WriteSeq;
-        Volatile.Write(ref _producer.WriteSeq, seq + 1);
-        Thread.MemoryBarrier();
+            int head = _producer.Head;
+            _buffer[head] = value;
 
-        int head = _producer.Head;
-        _buffer[head] = value;
+            int nextHead = head + 1;
+            if (nextHead >= _capacity) nextHead = 0;
+            _producer.Head = nextHead;
 
-        int nextHead = head + 1;
-        if (nextHead >= _capacity) nextHead = 0;
-        _producer.Head = nextHead;
+            if (_producer.Count < _capacity)
+                _producer.Count++;
 
-        if (_producer.Count < _capacity)
-            _producer.Count++;
+            _producer.TotalPushed++;
 
-        _producer.TotalPushed++;
-
-        Volatile.Write(ref _producer.WriteSeq, seq + 2);
+            Volatile.Write(ref _producer.WriteSeq, seq + 2);
+        }
+        finally
+        {
+            ExitOp();
+        }
         _onChanged?.Invoke();
     }
 
     public void Append(ReadOnlySpan<float> values)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (values.IsEmpty) return;
-
-        long seq = _producer.WriteSeq;
-        Volatile.Write(ref _producer.WriteSeq, seq + 1);
-        Thread.MemoryBarrier();
-
-        if (values.Length >= _capacity)
+        EnterOp();
+        try
         {
-            values[^_capacity..].CopyTo(new Span<float>(_buffer, _capacity));
-            _producer.Head = 0;
-            _producer.Count = _capacity;
-            _producer.TotalPushed += values.Length;
-        }
-        else
-        {
-            int head = _producer.Head;
-            int chunk1 = Math.Min(values.Length, _capacity - head);
-            values[..chunk1].CopyTo(new Span<float>(_buffer + head, chunk1));
-            int chunk2 = values.Length - chunk1;
-            if (chunk2 > 0)
+            if (values.IsEmpty) return;
+
+            long seq = _producer.WriteSeq;
+            Volatile.Write(ref _producer.WriteSeq, seq + 1);
+            Thread.MemoryBarrier();
+
+            if (values.Length >= _capacity)
             {
-                values[chunk1..].CopyTo(new Span<float>(_buffer, chunk2));
+                values[^_capacity..].CopyTo(new Span<float>(_buffer, _capacity));
+                _producer.Head = 0;
+                _producer.Count = _capacity;
+                _producer.TotalPushed += values.Length;
+            }
+            else
+            {
+                int head = _producer.Head;
+                int chunk1 = Math.Min(values.Length, _capacity - head);
+                values[..chunk1].CopyTo(new Span<float>(_buffer + head, chunk1));
+                int chunk2 = values.Length - chunk1;
+                if (chunk2 > 0)
+                {
+                    values[chunk1..].CopyTo(new Span<float>(_buffer, chunk2));
+                }
+
+                _producer.Head = (head + values.Length) % _capacity;
+                _producer.Count = Math.Min(_capacity, _producer.Count + values.Length);
+                _producer.TotalPushed += values.Length;
             }
 
-            _producer.Head = (head + values.Length) % _capacity;
-            _producer.Count = Math.Min(_capacity, _producer.Count + values.Length);
-            _producer.TotalPushed += values.Length;
+            Volatile.Write(ref _producer.WriteSeq, seq + 2);
         }
-
-        Volatile.Write(ref _producer.WriteSeq, seq + 2);
+        finally
+        {
+            ExitOp();
+        }
         _onChanged?.Invoke();
     }
 
     public void Clear()
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        EnterOp();
+        try
+        {
+            long seq = _producer.WriteSeq;
+            Volatile.Write(ref _producer.WriteSeq, seq + 1);
+            Thread.MemoryBarrier();
 
-        long seq = _producer.WriteSeq;
-        Volatile.Write(ref _producer.WriteSeq, seq + 1);
-        Thread.MemoryBarrier();
+            _producer.Head = 0;
+            _producer.Count = 0;
+            _producer.TotalPushed = 0;
 
-        _producer.Head = 0;
-        _producer.Count = 0;
-        _producer.TotalPushed = 0;
-
-        Volatile.Write(ref _producer.WriteSeq, seq + 2);
+            Volatile.Write(ref _producer.WriteSeq, seq + 2);
+        }
+        finally
+        {
+            ExitOp();
+        }
         _onChanged?.Invoke();
     }
 
     private void SnapshotInto(float[] dest, out int outCount, out long outTotalPushed)
     {
-        var spin = new SpinWait();
-        for (int attempt = 0; attempt < 32; attempt++)
+        EnterOp();
+        try
         {
-            long seq1 = Volatile.Read(ref _producer.WriteSeq);
-            if ((seq1 & 1) != 0)
+            var spin = new SpinWait();
+            for (int attempt = 0; attempt < 32; attempt++)
             {
+                long seq1 = Volatile.Read(ref _producer.WriteSeq);
+                if ((seq1 & 1) != 0)
+                {
+                    spin.SpinOnce();
+                    continue;
+                }
+
+                Thread.MemoryBarrier();
+
+                int count = Volatile.Read(ref _producer.Count);
+                int head = Volatile.Read(ref _producer.Head);
+                long total = Volatile.Read(ref _producer.TotalPushed);
+
+                if (count > 0)
+                {
+                    int clampedCount = Math.Min(count, _capacity);
+                    int startIdx = (total >= _capacity) ? (head % _capacity) : 0;
+                    if ((uint)startIdx >= (uint)_capacity) startIdx = 0;
+
+                    int chunk1 = Math.Min(clampedCount, _capacity - startIdx);
+                    new ReadOnlySpan<float>(_buffer + startIdx, chunk1).CopyTo(dest.AsSpan(0, chunk1));
+                    int chunk2 = clampedCount - chunk1;
+                    if (chunk2 > 0)
+                    {
+                        new ReadOnlySpan<float>(_buffer, chunk2).CopyTo(dest.AsSpan(chunk1, chunk2));
+                    }
+                    count = clampedCount;
+                }
+
+                Thread.MemoryBarrier();
+                long seq2 = Volatile.Read(ref _producer.WriteSeq);
+                if (seq1 == seq2)
+                {
+                    Volatile.Write(ref _consumer.Value, seq2);
+                    Volatile.Write(ref _consumer.CachedRemote, seq2);
+                    outCount = count;
+                    outTotalPushed = total;
+                    return;
+                }
+
                 spin.SpinOnce();
-                continue;
             }
 
-            Thread.MemoryBarrier();
+            // Bounded saturation fallback: producer is running an unthrottled tight Append loop;
+            // take a bounds-clamped copy without blocking or throwing.
+            int fbCount = Math.Clamp(Volatile.Read(ref _producer.Count), 0, _capacity);
+            int fbHead = Volatile.Read(ref _producer.Head);
+            if ((uint)fbHead >= (uint)_capacity) fbHead = 0;
+            long fbTotal = Volatile.Read(ref _producer.TotalPushed);
+            if (fbTotal < fbCount) fbTotal = fbCount;
 
-            int count = Volatile.Read(ref _producer.Count);
-            int head = Volatile.Read(ref _producer.Head);
-            long total = Volatile.Read(ref _producer.TotalPushed);
-
-            if (count > 0)
+            if (fbCount > 0)
             {
-                int clampedCount = Math.Min(count, _capacity);
-                int startIdx = (total >= _capacity) ? (head % _capacity) : 0;
-                if ((uint)startIdx >= (uint)_capacity) startIdx = 0;
-
-                int chunk1 = Math.Min(clampedCount, _capacity - startIdx);
+                int startIdx = (fbTotal >= _capacity) ? fbHead : 0;
+                int chunk1 = Math.Min(fbCount, _capacity - startIdx);
                 new ReadOnlySpan<float>(_buffer + startIdx, chunk1).CopyTo(dest.AsSpan(0, chunk1));
-                int chunk2 = clampedCount - chunk1;
+                int chunk2 = fbCount - chunk1;
                 if (chunk2 > 0)
                 {
                     new ReadOnlySpan<float>(_buffer, chunk2).CopyTo(dest.AsSpan(chunk1, chunk2));
                 }
-                count = clampedCount;
             }
 
-            Thread.MemoryBarrier();
-            long seq2 = Volatile.Read(ref _producer.WriteSeq);
-            if (seq1 == seq2)
-            {
-                Volatile.Write(ref _consumer.Value, seq2);
-                Volatile.Write(ref _consumer.CachedRemote, seq2);
-                outCount = count;
-                outTotalPushed = total;
-                return;
-            }
-
-            spin.SpinOnce();
+            long finalSeq = Volatile.Read(ref _producer.WriteSeq);
+            Volatile.Write(ref _consumer.Value, finalSeq);
+            Volatile.Write(ref _consumer.CachedRemote, finalSeq);
+            outCount = fbCount;
+            outTotalPushed = fbTotal;
         }
-
-        // Bounded saturation fallback: producer is running an unthrottled tight Append loop;
-        // take a bounds-clamped copy without blocking or throwing.
-        int fbCount = Math.Clamp(Volatile.Read(ref _producer.Count), 0, _capacity);
-        int fbHead = Volatile.Read(ref _producer.Head);
-        if ((uint)fbHead >= (uint)_capacity) fbHead = 0;
-        long fbTotal = Volatile.Read(ref _producer.TotalPushed);
-        if (fbTotal < fbCount) fbTotal = fbCount;
-
-        if (fbCount > 0)
+        finally
         {
-            int startIdx = (fbTotal >= _capacity) ? fbHead : 0;
-            int chunk1 = Math.Min(fbCount, _capacity - startIdx);
-            new ReadOnlySpan<float>(_buffer + startIdx, chunk1).CopyTo(dest.AsSpan(0, chunk1));
-            int chunk2 = fbCount - chunk1;
-            if (chunk2 > 0)
-            {
-                new ReadOnlySpan<float>(_buffer, chunk2).CopyTo(dest.AsSpan(chunk1, chunk2));
-            }
+            ExitOp();
         }
-
-        long finalSeq = Volatile.Read(ref _producer.WriteSeq);
-        Volatile.Write(ref _consumer.Value, finalSeq);
-        Volatile.Write(ref _consumer.CachedRemote, finalSeq);
-        outCount = fbCount;
-        outTotalPushed = fbTotal;
     }
 
     public AxisLimits GetLimits()
@@ -388,6 +428,12 @@ public sealed unsafe class StreamingLinePlot : IHitTestablePlottable, IVersionNo
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
+            var spin = new SpinWait();
+            while (Volatile.Read(ref _activeOps) != 0)
+            {
+                spin.SpinOnce();
+            }
+
             if (_buffer != null)
             {
                 NativeMemory.AlignedFree(_buffer);

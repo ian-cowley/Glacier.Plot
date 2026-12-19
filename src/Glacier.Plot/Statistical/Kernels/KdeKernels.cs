@@ -23,6 +23,7 @@ public static unsafe class KdeKernels
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float FastExpScalar(float x)
     {
+        if (float.IsNaN(x)) return float.NaN;
         if (x < UnderflowThreshold) return 0f;
         if (x > 0f) x = 0f;
 
@@ -67,7 +68,9 @@ public static unsafe class KdeKernels
         var scale = Vector512.AsSingle(expBits);
 
         var result = Vector512.Multiply(p, scale);
-        return Vector512.ConditionalSelect(Vector512.LessThan(x, vUnderflow), vZero, result);
+        var isNan = Vector512.IsNaN(x);
+        result = Vector512.ConditionalSelect(Vector512.LessThan(x, vUnderflow), vZero, result);
+        return Vector512.ConditionalSelect(isNan, x, result);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -102,7 +105,9 @@ public static unsafe class KdeKernels
         var scale = Vector256.AsSingle(expBits);
 
         var result = Vector256.Multiply(p, scale);
-        return Vector256.ConditionalSelect(Vector256.LessThan(x, vUnderflow), vZero, result);
+        var isNan = Vector256.IsNaN(x);
+        result = Vector256.ConditionalSelect(Vector256.LessThan(x, vUnderflow), vZero, result);
+        return Vector256.ConditionalSelect(isNan, x, result);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -137,7 +142,9 @@ public static unsafe class KdeKernels
         var scale = Vector128.AsSingle(expBits);
 
         var result = Vector128.Multiply(p, scale);
-        return Vector128.ConditionalSelect(Vector128.LessThan(x, vUnderflow), vZero, result);
+        var isNan = Vector128.IsNaN(x);
+        result = Vector128.ConditionalSelect(Vector128.LessThan(x, vUnderflow), vZero, result);
+        return Vector128.ConditionalSelect(isNan, x, result);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
