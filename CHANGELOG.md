@@ -2,6 +2,16 @@
 
 All notable changes to `Glacier.Plot` are documented here.
 
+## v2.1.0 (2026-12-21)
+
+- **Apple Silicon Metal 4 Backend:** Added `MetalPlotContext.cs` and MSL plot/KDE kernels (`minmax_decimate`, `transform_coords`, `lttb_bucket_averages`, `kde_evaluate`), wired through `GpuPlotContext.cs`, `GpuPlotAccelerator.cs`, `GpuStatsAccelerator.cs`, and `GpuTarget.cs`, with `MetalPlotTests.cs`.
+- **NuGet Dependency Bumps:** `Glacier.Gpu` `2.0.0 -> 2.1.0`, `Glacier.Graphics` `2.0.0 -> 2.1.0`, `Glacier.Polaris` `1.2.7 -> 1.2.11`, `Glacier.Tensor` `2.0.0 -> 2.1.0`.
+- **Verified Apple M6 Benchmarks** (`MTLGPUFamilyApple11`, `macOS 27.3.0`, `.NET 10.0.16`, Release, `DOTNET_GCHeapHardLimit=0x200000000`):
+  - `minmax_decimate_fp32` (`1M pts -> 2000 px`): `3,428.8 M pts/s` (`27.43 GB/s`, median `0.2917 ms`).
+  - `transform_coords_fp32` (`1M pts`): `2,060.6 M pts/s` (`32.97 GB/s`, median `0.4853 ms`).
+  - `lttb_bucket_averages_fp32` (`1M pts -> 2000 buckets`): `3,341.1 M pts/s` (`26.73 GB/s`, median `0.2993 ms`).
+  - `kde_evaluate_fp32` (`10K samples x 512 grid`): `8,416.2 M evals/s` (median `0.6083 ms`).
+
 ## v2.0.0
 
 - **Ecosystem v2.0.0 Dependency & AOT Alignment:** Bumped `Glacier.Gpu`, `Glacier.Graphics`, and `Glacier.Tensor` to `2.0.0` (`Glacier.Polaris` aligned at `1.2.7`), set `<Version>2.0.0</Version>`, enabled `<EnableTrimAnalyzer>true</EnableTrimAnalyzer>`, `<EnableAotAnalyzer>true</EnableAotAnalyzer>`, and `<IsAotCompatible>true</IsAotCompatible>`, kept 100% `v1.x` public API compatibility and zero `System.Reflection` in `src/`, and added `--filter "Hardware!=Gpu"` to `.github/workflows/publish-nuget.yml`.
