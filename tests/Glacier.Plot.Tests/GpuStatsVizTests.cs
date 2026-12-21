@@ -17,8 +17,9 @@ public class GpuStatsVizTests
         bool nvidia = GpuStatsAccelerator.IsNvidiaAvailable;
         bool amd = GpuStatsAccelerator.IsAmdAvailable;
         bool vulkan = GpuStatsAccelerator.IsVulkanAvailable;
+        bool metal = GpuStatsAccelerator.IsMetalAvailable;
         bool any = GpuStatsAccelerator.IsGpuAvailable;
-        Assert.Equal(nvidia || amd || vulkan, any);
+        Assert.Equal(nvidia || amd || vulkan || metal, any);
     }
 
     [Fact]
@@ -217,10 +218,11 @@ public class GpuStatsVizTests
         using (CudaPlotContext.BeginTestNvidiaUnavailableScope())
         {
             Assert.False(GpuStatsAccelerator.IsNvidiaAvailable);
-            Assert.Equal(GpuStatsAccelerator.IsAmdAvailable || GpuStatsAccelerator.IsVulkanAvailable, GpuStatsAccelerator.IsGpuAvailable);
+            Assert.Equal(GpuStatsAccelerator.IsAmdAvailable || GpuStatsAccelerator.IsVulkanAvailable || GpuStatsAccelerator.IsMetalAvailable, GpuStatsAccelerator.IsGpuAvailable);
 
             using (GpuPlotContext.BeginTestAmdUnavailableScope())
             using (GpuPlotContext.BeginTestVulkanUnavailableScope())
+            using (GpuPlotContext.BeginTestMetalUnavailableScope())
             {
                 Assert.False(GpuStatsAccelerator.IsGpuAvailable);
             }

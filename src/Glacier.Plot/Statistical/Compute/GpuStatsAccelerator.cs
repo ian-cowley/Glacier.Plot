@@ -19,8 +19,8 @@ namespace Glacier.Plot.Statistical.Compute;
 /// <summary>
 /// Multi-backend GPU hardware accelerator for Glacier.Plot statistical kernels.
 /// Accelerates 1D and 2D Kernel Density Estimation (KDE) across NVIDIA CUDA (PTX),
-/// AMD ROCm/HIP (COv5 HSACO via <see cref="AmdRdnaEngine"/>), and universal Vulkan 1.1–1.3+ compute
-/// via <see cref="GpuPlotContext"/>, with multi-threaded AVX-512 / AVX2 / AdvSimd CPU fallback.
+/// AMD ROCm/HIP (COv5 HSACO via <see cref="AmdRdnaEngine"/>), universal Vulkan 1.1–1.3+ compute,
+/// and Apple Silicon Metal via <see cref="GpuPlotContext"/>, with multi-threaded AVX-512 / AVX2 / AdvSimd CPU fallback.
 /// </summary>
 public static unsafe class GpuStatsAccelerator
 {
@@ -33,11 +33,14 @@ public static unsafe class GpuStatsAccelerator
     /// <summary>Gets whether universal hardware Vulkan compute kernel offload is available.</summary>
     public static bool IsVulkanAvailable => GpuPlotContext.IsVulkanAvailable;
 
+    /// <summary>Gets whether Apple Silicon Metal compute kernel offload is available.</summary>
+    public static bool IsMetalAvailable => GpuPlotContext.IsMetalAvailable;
+
     /// <summary>Gets whether bare-metal GPU kernel acceleration is available.</summary>
     public static bool IsGpuAvailable => GpuPlotContext.IsGpuAvailable;
 
     /// <summary>
-    /// Releases all pooled CUDA, AMD HIP, and Vulkan buffers, streams, pipelines, loaded modules,
+    /// Releases all pooled CUDA, AMD HIP, Vulkan, and Apple Metal buffers, streams, pipelines, loaded modules,
     /// and active device contexts.
     /// </summary>
     public static void ReleaseGpuResources() => GpuPlotContext.ReleaseGpuResources();
@@ -88,7 +91,16 @@ public static unsafe class GpuStatsAccelerator
                     throw new PlatformNotSupportedException("Hardware Vulkan compute backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
                 throw new InvalidOperationException("Vulkan compute execution failed for GpuStatsAccelerator.EvaluateKde.");
 
+            case GpuTarget.Metal:
+                if (TryExecuteMetalKde1D(samples, grid, outDensity, numSamples, numGrid, invH2, normFactor))
+                    return;
+                if (!IsMetalAvailable)
+                    throw new PlatformNotSupportedException("Apple Metal backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("Apple Metal execution failed for GpuStatsAccelerator.EvaluateKde.");
+
             case GpuTarget.Auto when workItems >= 32768:
+                if (OperatingSystem.IsMacOS() && IsMetalAvailable && TryExecuteMetalKde1D(samples, grid, outDensity, numSamples, numGrid, invH2, normFactor))
+                    return;
                 if (IsNvidiaAvailable && TryExecuteCudaKde1D(samples, grid, outDensity, numSamples, numGrid, invH2, normFactor))
                     return;
                 if (IsAmdAvailable && TryExecuteAmdKde1D(samples, grid, outDensity, numSamples, numGrid, invH2, normFactor))
@@ -165,7 +177,16 @@ public static unsafe class GpuStatsAccelerator
                     throw new PlatformNotSupportedException("Hardware Vulkan compute backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
                 throw new InvalidOperationException("Vulkan compute execution failed for GpuStatsAccelerator.EvaluateKde2D.");
 
+            case GpuTarget.Metal:
+                if (TryExecuteMetalKde2D(xSamples, ySamples, xGrid, yGrid, outDensity, numSamples, nx, ny, gridTotal, invHx2, invHy2, normFactor))
+                    return;
+                if (!IsMetalAvailable)
+                    throw new PlatformNotSupportedException("Apple Metal backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("Apple Metal execution failed for GpuStatsAccelerator.EvaluateKde2D.");
+
             case GpuTarget.Auto when workItems >= 32768:
+                if (OperatingSystem.IsMacOS() && IsMetalAvailable && TryExecuteMetalKde2D(xSamples, ySamples, xGrid, yGrid, outDensity, numSamples, nx, ny, gridTotal, invHx2, invHy2, normFactor))
+                    return;
                 if (IsNvidiaAvailable && TryExecuteCudaKde2D(xSamples, ySamples, xGrid, yGrid, outDensity, numSamples, nx, ny, gridTotal, invHx2, invHy2, normFactor))
                     return;
                 if (IsAmdAvailable && TryExecuteAmdKde2D(xSamples, ySamples, xGrid, yGrid, outDensity, numSamples, nx, ny, gridTotal, invHx2, invHy2, normFactor))
@@ -702,6 +723,63 @@ public static unsafe class GpuStatsAccelerator
         finally
         {
             GpuPlotContext.ExitVulkanExecutionReadLock();
+        }
+    }
+
+    #endregion
+
+    #region Apple Silicon Metal Compute Dispatch
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryExecuteMetalKde1D(
+        ReadOnlySpan<float> samples,
+        ReadOnlySpan<float> grid,
+        Span<float> outDensity,
+        int numSamples,
+        int numGrid,
+        float invH2,
+        float normFactor)
+    {
+        if (!OperatingSystem.IsMacOS() || !GpuPlotContext.TryEnterMetalExecutionReadLock())
+            return false;
+
+        try
+        {
+            return MetalPlotContext.TryExecuteKde1DMacOS(
+                samples, grid, outDensity, numSamples, numGrid, invH2, normFactor);
+        }
+        finally
+        {
+            GpuPlotContext.ExitMetalExecutionReadLock();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryExecuteMetalKde2D(
+        ReadOnlySpan<float> xSamples,
+        ReadOnlySpan<float> ySamples,
+        ReadOnlySpan<float> xGrid,
+        ReadOnlySpan<float> yGrid,
+        Span<float> outDensity,
+        int numSamples,
+        int nx,
+        int ny,
+        int gridTotal,
+        float invHx2,
+        float invHy2,
+        float normFactor)
+    {
+        if (!OperatingSystem.IsMacOS() || !GpuPlotContext.TryEnterMetalExecutionReadLock())
+            return false;
+
+        try
+        {
+            return MetalPlotContext.TryExecuteKde2DMacOS(
+                xSamples, ySamples, xGrid, yGrid, outDensity, numSamples, nx, ny, gridTotal, invHx2, invHy2, normFactor);
+        }
+        finally
+        {
+            GpuPlotContext.ExitMetalExecutionReadLock();
         }
     }
 

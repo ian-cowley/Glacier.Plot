@@ -9,5 +9,6 @@ public enum GpuTarget
     Cpu = 1,
     Nvidia = 2,
     Amd = 3,
-    Vulkan = 4
+    Vulkan = 4,
+    Metal = 5
 }

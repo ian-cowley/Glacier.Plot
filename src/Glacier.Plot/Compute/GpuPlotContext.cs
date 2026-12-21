@@ -22,7 +22,7 @@ namespace Glacier.Plot.Compute;
 /// <summary>
 /// Unified multi-backend GPU context, compiled kernel manager, and <see cref="GpuBufferPool{T}"/> /
 /// <see cref="PinnedHostBuffer{T}"/> resource pool across NVIDIA CUDA, AMD ROCm/HIP (COv5 HSACO),
-/// and universal Vulkan 1.1–1.3+ compute via <c>Glacier.Gpu 2.0.0</c>.
+/// universal Vulkan 1.1–1.3+ compute, and Apple Silicon Metal via <c>Glacier.Gpu 2.0.0</c>.
 /// </summary>
 internal static unsafe class GpuPlotContext
 {
@@ -78,6 +78,7 @@ internal static unsafe class GpuPlotContext
     private static readonly AsyncLocal<bool> s_simulateNvidiaUnavailable = new();
     private static readonly AsyncLocal<bool> s_simulateAmdUnavailable = new();
     private static readonly AsyncLocal<bool> s_simulateVulkanUnavailable = new();
+    private static readonly AsyncLocal<bool> s_simulateMetalUnavailable = new();
     private static readonly AsyncLocal<bool> s_simulateExecutionFailure = new();
 
     static GpuPlotContext()
@@ -161,7 +162,26 @@ internal static unsafe class GpuPlotContext
         }
     }
 
-    internal static bool IsGpuAvailable => IsNvidiaAvailable || IsAmdAvailable || IsVulkanAvailable;
+    internal static bool IsMetalAvailable
+    {
+        get
+        {
+            if (!OperatingSystem.IsMacOS() || s_simulateMetalUnavailable.Value)
+                return false;
+
+            s_lifecycleLock.EnterReadLock();
+            try
+            {
+                return !s_simulateMetalUnavailable.Value && MetalPlotContext.EnsureInitialized();
+            }
+            finally
+            {
+                s_lifecycleLock.ExitReadLock();
+            }
+        }
+    }
+
+    internal static bool IsGpuAvailable => IsNvidiaAvailable || IsAmdAvailable || IsVulkanAvailable || IsMetalAvailable;
 
     internal static IntPtr ContextHandle => s_cuContext;
     internal static IntPtr MinMaxFn => s_fnMinMax;
@@ -215,6 +235,13 @@ internal static unsafe class GpuPlotContext
                 {
                     throw new PlatformNotSupportedException(
                         "Hardware Vulkan compute backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                }
+                return;
+            case GpuTarget.Metal:
+                if (!IsMetalAvailable)
+                {
+                    throw new PlatformNotSupportedException(
+                        "Apple Metal backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
                 }
                 return;
             default:
@@ -332,6 +359,33 @@ internal static unsafe class GpuPlotContext
     }
 
     internal static void ExitVulkanExecutionReadLock() => s_lifecycleLock.ExitReadLock();
+
+    internal static bool TryEnterMetalExecutionReadLock()
+    {
+        if (!OperatingSystem.IsMacOS() || s_simulateMetalUnavailable.Value)
+            return false;
+
+        s_lifecycleLock.EnterReadLock();
+        bool transferLockToCaller = false;
+        try
+        {
+            if (!s_simulateMetalUnavailable.Value &&
+                MetalPlotContext.EnsureInitialized() &&
+                MetalPlotContext.IsReady)
+            {
+                transferLockToCaller = true;
+                return true;
+            }
+            return false;
+        }
+        finally
+        {
+            if (!transferLockToCaller)
+                s_lifecycleLock.ExitReadLock();
+        }
+    }
+
+    internal static void ExitMetalExecutionReadLock() => s_lifecycleLock.ExitReadLock();
 
     #endregion
 
@@ -1205,6 +1259,10 @@ internal static unsafe class GpuPlotContext
                 RollbackVulkanInit();
                 Volatile.Write(ref s_vkAvailable, false);
                 Volatile.Write(ref s_vkInitialized, false);
+
+                // 4. Apple Metal teardown
+                if (OperatingSystem.IsMacOS())
+                    MetalPlotContext.ReleaseResources();
             }
         }
         finally
@@ -1214,22 +1272,26 @@ internal static unsafe class GpuPlotContext
     }
 
     internal static IDisposable BeginTestNvidiaUnavailableScope()
-        => new TestSimulationScope(simulateNvidiaUnavailable: true, simulateAmdUnavailable: null, simulateVulkanUnavailable: null, simulateExecutionFailure: null);
+        => new TestSimulationScope(simulateNvidiaUnavailable: true, simulateAmdUnavailable: null, simulateVulkanUnavailable: null, simulateMetalUnavailable: null, simulateExecutionFailure: null);
 
     internal static IDisposable BeginTestAmdUnavailableScope()
-        => new TestSimulationScope(simulateNvidiaUnavailable: null, simulateAmdUnavailable: true, simulateVulkanUnavailable: null, simulateExecutionFailure: null);
+        => new TestSimulationScope(simulateNvidiaUnavailable: null, simulateAmdUnavailable: true, simulateVulkanUnavailable: null, simulateMetalUnavailable: null, simulateExecutionFailure: null);
 
     internal static IDisposable BeginTestVulkanUnavailableScope()
-        => new TestSimulationScope(simulateNvidiaUnavailable: null, simulateAmdUnavailable: null, simulateVulkanUnavailable: true, simulateExecutionFailure: null);
+        => new TestSimulationScope(simulateNvidiaUnavailable: null, simulateAmdUnavailable: null, simulateVulkanUnavailable: true, simulateMetalUnavailable: null, simulateExecutionFailure: null);
+
+    internal static IDisposable BeginTestMetalUnavailableScope()
+        => new TestSimulationScope(simulateNvidiaUnavailable: null, simulateAmdUnavailable: null, simulateVulkanUnavailable: null, simulateMetalUnavailable: true, simulateExecutionFailure: null);
 
     internal static IDisposable BeginTestExecutionFailureScope()
-        => new TestSimulationScope(simulateNvidiaUnavailable: null, simulateAmdUnavailable: null, simulateVulkanUnavailable: null, simulateExecutionFailure: true);
+        => new TestSimulationScope(simulateNvidiaUnavailable: null, simulateAmdUnavailable: null, simulateVulkanUnavailable: null, simulateMetalUnavailable: null, simulateExecutionFailure: true);
 
     private sealed class TestSimulationScope : IDisposable
     {
         private readonly bool _prevNvidiaUnavailable;
         private readonly bool _prevAmdUnavailable;
         private readonly bool _prevVulkanUnavailable;
+        private readonly bool _prevMetalUnavailable;
         private readonly bool _prevExecutionFailure;
         private bool _disposed;
 
@@ -1237,11 +1299,13 @@ internal static unsafe class GpuPlotContext
             bool? simulateNvidiaUnavailable,
             bool? simulateAmdUnavailable,
             bool? simulateVulkanUnavailable,
+            bool? simulateMetalUnavailable,
             bool? simulateExecutionFailure)
         {
             _prevNvidiaUnavailable = s_simulateNvidiaUnavailable.Value;
             _prevAmdUnavailable = s_simulateAmdUnavailable.Value;
             _prevVulkanUnavailable = s_simulateVulkanUnavailable.Value;
+            _prevMetalUnavailable = s_simulateMetalUnavailable.Value;
             _prevExecutionFailure = s_simulateExecutionFailure.Value;
 
             if (simulateNvidiaUnavailable.HasValue)
@@ -1250,6 +1314,8 @@ internal static unsafe class GpuPlotContext
                 s_simulateAmdUnavailable.Value = simulateAmdUnavailable.Value;
             if (simulateVulkanUnavailable.HasValue)
                 s_simulateVulkanUnavailable.Value = simulateVulkanUnavailable.Value;
+            if (simulateMetalUnavailable.HasValue)
+                s_simulateMetalUnavailable.Value = simulateMetalUnavailable.Value;
             if (simulateExecutionFailure.HasValue)
                 s_simulateExecutionFailure.Value = simulateExecutionFailure.Value;
         }
@@ -1261,6 +1327,7 @@ internal static unsafe class GpuPlotContext
             s_simulateNvidiaUnavailable.Value = _prevNvidiaUnavailable;
             s_simulateAmdUnavailable.Value = _prevAmdUnavailable;
             s_simulateVulkanUnavailable.Value = _prevVulkanUnavailable;
+            s_simulateMetalUnavailable.Value = _prevMetalUnavailable;
             s_simulateExecutionFailure.Value = _prevExecutionFailure;
         }
     }
