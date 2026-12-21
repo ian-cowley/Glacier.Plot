@@ -20,8 +20,9 @@ namespace Glacier.Plot.Compute;
 /// <summary>
 /// Multi-backend hardware GPU and SIMD CPU accelerator for Glacier.Plot decimation and coordinate transforms.
 /// Executes compute kernels across NVIDIA CUDA (PTX), AMD ROCm/HIP (COv5 HSACO via <see cref="AmdRdnaEngine"/>),
-/// and universal Vulkan 1.1–1.3+ compute (SPIR-V via <see cref="VulkanEngine"/>) using <c>Glacier.Gpu 2.0.0</c>,
-/// with multi-core AVX-512 / AVX2 SIMD kernels on CPU hosts.
+/// universal Vulkan 1.1–1.3+ compute (SPIR-V via <see cref="VulkanEngine"/>), and Apple Silicon Metal
+/// (MSL via <see cref="MetalDriver.NativeRuntime"/>) using <c>Glacier.Gpu 2.0.0</c>,
+/// with multi-core AVX-512 / AVX2 / AdvSimd SIMD kernels on CPU hosts.
 /// </summary>
 public static unsafe class GpuPlotAccelerator
 {
@@ -34,11 +35,14 @@ public static unsafe class GpuPlotAccelerator
     /// <summary>Gets whether universal hardware Vulkan compute kernel offload is available.</summary>
     public static bool IsVulkanAvailable => GpuPlotContext.IsVulkanAvailable;
 
+    /// <summary>Gets whether Apple Silicon Metal compute kernel offload is available.</summary>
+    public static bool IsMetalAvailable => GpuPlotContext.IsMetalAvailable;
+
     /// <summary>Gets whether any bare-metal GPU kernel acceleration backend is available.</summary>
     public static bool IsGpuAvailable => GpuPlotContext.IsGpuAvailable;
 
     /// <summary>
-    /// Releases all pooled CUDA, AMD HIP, and Vulkan buffers, streams, pipelines, loaded modules,
+    /// Releases all pooled CUDA, AMD HIP, Vulkan, and Apple Metal buffers, streams, pipelines, loaded modules,
     /// and active device contexts. Safe to call multiple times; subsequent GPU calls re-initialize cleanly.
     /// </summary>
     public static void ReleaseGpuResources() => GpuPlotContext.ReleaseGpuResources();
@@ -98,7 +102,16 @@ public static unsafe class GpuPlotAccelerator
                     throw new PlatformNotSupportedException("Hardware Vulkan compute backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
                 throw new InvalidOperationException("Vulkan compute execution failed for GpuPlotAccelerator.MinMaxDownsample.");
 
+            case GpuTarget.Metal:
+                if (TryExecuteMetalMinMax(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints))
+                    return targetPoints;
+                if (!IsMetalAvailable)
+                    throw new PlatformNotSupportedException("Apple Metal backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("Apple Metal execution failed for GpuPlotAccelerator.MinMaxDownsample.");
+
             case GpuTarget.Auto when totalPoints >= 32768:
+                if (OperatingSystem.IsMacOS() && IsMetalAvailable && TryExecuteMetalMinMax(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints))
+                    return targetPoints;
                 if (IsNvidiaAvailable && TryExecuteCudaMinMax(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints))
                     return targetPoints;
                 if (IsAmdAvailable && TryExecuteAmdMinMax(xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints))
@@ -199,7 +212,16 @@ public static unsafe class GpuPlotAccelerator
                     throw new PlatformNotSupportedException("Hardware Vulkan compute backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
                 throw new InvalidOperationException("Vulkan compute execution failed for GpuPlotAccelerator.TransformCoordinates.");
 
+            case GpuTarget.Metal:
+                if (TryExecuteMetalTransformCoords(xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom))
+                    return;
+                if (!IsMetalAvailable)
+                    throw new PlatformNotSupportedException("Apple Metal backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("Apple Metal execution failed for GpuPlotAccelerator.TransformCoordinates.");
+
             case GpuTarget.Auto when n >= 65536:
+                if (OperatingSystem.IsMacOS() && IsMetalAvailable && TryExecuteMetalTransformCoords(xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom))
+                    return;
                 if (IsNvidiaAvailable && TryExecuteCudaTransformCoords(xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom))
                     return;
                 if (IsAmdAvailable && TryExecuteAmdTransformCoords(xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom))
@@ -323,7 +345,16 @@ public static unsafe class GpuPlotAccelerator
                     throw new PlatformNotSupportedException("Hardware Vulkan compute backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
                 throw new InvalidOperationException("Vulkan compute execution failed for GpuPlotAccelerator.ComputeBucketAverages.");
 
+            case GpuTarget.Metal:
+                if (TryExecuteMetalBucketAvgs(xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize))
+                    return;
+                if (!IsMetalAvailable)
+                    throw new PlatformNotSupportedException("Apple Metal backend is not available on this host; use GpuTarget.Auto or GpuTarget.Cpu.");
+                throw new InvalidOperationException("Apple Metal execution failed for GpuPlotAccelerator.ComputeBucketAverages.");
+
             case GpuTarget.Auto when totalPoints >= 65536:
+                if (OperatingSystem.IsMacOS() && IsMetalAvailable && TryExecuteMetalBucketAvgs(xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize))
+                    return;
                 if (IsNvidiaAvailable && TryExecuteCudaBucketAvgs(xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize))
                     return;
                 if (IsAmdAvailable && TryExecuteAmdBucketAvgs(xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize))
@@ -1174,6 +1205,87 @@ public static unsafe class GpuPlotAccelerator
         finally
         {
             GpuPlotContext.ExitVulkanExecutionReadLock();
+        }
+    }
+
+    #endregion
+
+    #region Apple Silicon Metal Compute Dispatch
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryExecuteMetalMinMax(
+        ReadOnlySpan<float> xValues,
+        ReadOnlySpan<float> yValues,
+        int targetPixelWidth,
+        Span<float> outX,
+        Span<float> outY,
+        float bucketSize,
+        int totalPoints,
+        int targetPoints)
+    {
+        if (!OperatingSystem.IsMacOS() || !GpuPlotContext.TryEnterMetalExecutionReadLock())
+            return false;
+
+        try
+        {
+            return MetalPlotContext.TryExecuteMinMaxMacOS(
+                xValues, yValues, targetPixelWidth, outX, outY, bucketSize, totalPoints, targetPoints);
+        }
+        finally
+        {
+            GpuPlotContext.ExitMetalExecutionReadLock();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryExecuteMetalTransformCoords(
+        ReadOnlySpan<float> xIn,
+        ReadOnlySpan<float> yIn,
+        Span<float> xOut,
+        Span<float> yOut,
+        int n,
+        float xMin,
+        float yMin,
+        float pxPerX,
+        float pxPerY,
+        float dataLeft,
+        float dataBottom)
+    {
+        if (!OperatingSystem.IsMacOS() || !GpuPlotContext.TryEnterMetalExecutionReadLock())
+            return false;
+
+        try
+        {
+            return MetalPlotContext.TryExecuteTransformCoordsMacOS(
+                xIn, yIn, xOut, yOut, n, xMin, yMin, pxPerX, pxPerY, dataLeft, dataBottom);
+        }
+        finally
+        {
+            GpuPlotContext.ExitMetalExecutionReadLock();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryExecuteMetalBucketAvgs(
+        ReadOnlySpan<float> xIn,
+        ReadOnlySpan<float> yIn,
+        int numBuckets,
+        Span<float> avgX,
+        Span<float> avgY,
+        int totalPoints,
+        float bucketSize)
+    {
+        if (!OperatingSystem.IsMacOS() || !GpuPlotContext.TryEnterMetalExecutionReadLock())
+            return false;
+
+        try
+        {
+            return MetalPlotContext.TryExecuteBucketAvgsMacOS(
+                xIn, yIn, numBuckets, avgX, avgY, totalPoints, bucketSize);
+        }
+        finally
+        {
+            GpuPlotContext.ExitMetalExecutionReadLock();
         }
     }
 
