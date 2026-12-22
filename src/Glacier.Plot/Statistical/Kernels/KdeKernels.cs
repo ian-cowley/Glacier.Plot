@@ -132,11 +132,11 @@ public static unsafe class KdeKernels
         var c2 = Vector128.Create(0.5f);
         var c1 = Vector128.Create(1.0f);
 
-        var p = Vector128.Add(c4, Vector128.Multiply(r, c5));
-        p = Vector128.Add(c3, Vector128.Multiply(r, p));
-        p = Vector128.Add(c2, Vector128.Multiply(r, p));
-        p = Vector128.Add(c1, Vector128.Multiply(r, p));
-        p = Vector128.Add(c1, Vector128.Multiply(r, p));
+        var p = AdvSimd.FusedMultiplyAdd(c4, r, c5);
+        p = AdvSimd.FusedMultiplyAdd(c3, r, p);
+        p = AdvSimd.FusedMultiplyAdd(c2, r, p);
+        p = AdvSimd.FusedMultiplyAdd(c1, r, p);
+        p = AdvSimd.FusedMultiplyAdd(c1, r, p);
 
         var expBits = Vector128.ShiftLeft(Vector128.Add(k, Vector128.Create(127)), 23);
         var scale = Vector128.AsSingle(expBits);
@@ -364,17 +364,31 @@ public static unsafe class KdeKernels
         else if (AdvSimd.IsSupported && numSamples >= 4)
         {
             var vGrid = Vector128.Create(gridVal);
-            var vInvH2 = Vector128.Create(invH2);
-            var acc = Vector128<float>.Zero;
+            var vNegInvH2 = Vector128.Create(-invH2);
+            var acc0 = Vector128<float>.Zero;
+            var acc1 = Vector128<float>.Zero;
+            var acc2 = Vector128<float>.Zero;
+            var acc3 = Vector128<float>.Zero;
+
+            for (; s <= numSamples - 16; s += 16)
+            {
+                var d0 = Vector128.Subtract(vGrid, Vector128.Load(pSamples + s));
+                var d1 = Vector128.Subtract(vGrid, Vector128.Load(pSamples + s + 4));
+                var d2 = Vector128.Subtract(vGrid, Vector128.Load(pSamples + s + 8));
+                var d3 = Vector128.Subtract(vGrid, Vector128.Load(pSamples + s + 12));
+
+                acc0 = Vector128.Add(acc0, FastExpAdvSimd(Vector128.Multiply(Vector128.Multiply(d0, d0), vNegInvH2)));
+                acc1 = Vector128.Add(acc1, FastExpAdvSimd(Vector128.Multiply(Vector128.Multiply(d1, d1), vNegInvH2)));
+                acc2 = Vector128.Add(acc2, FastExpAdvSimd(Vector128.Multiply(Vector128.Multiply(d2, d2), vNegInvH2)));
+                acc3 = Vector128.Add(acc3, FastExpAdvSimd(Vector128.Multiply(Vector128.Multiply(d3, d3), vNegInvH2)));
+            }
 
             for (; s <= numSamples - 4; s += 4)
             {
                 var diff = Vector128.Subtract(vGrid, Vector128.Load(pSamples + s));
-                var diffSq = Vector128.Multiply(diff, diff);
-                var exponent = Vector128.Multiply(Vector128.Negate(diffSq), vInvH2);
-                acc = Vector128.Add(acc, FastExpAdvSimd(exponent));
+                acc0 = Vector128.Add(acc0, FastExpAdvSimd(Vector128.Multiply(Vector128.Multiply(diff, diff), vNegInvH2)));
             }
-            sum += Vector128.Sum(acc);
+            sum += Vector128.Sum(Vector128.Add(Vector128.Add(acc0, acc1), Vector128.Add(acc2, acc3)));
         }
 
         for (; s < numSamples; s++)
@@ -445,17 +459,31 @@ public static unsafe class KdeKernels
             var vInvHx2 = Vector128.Create(invHx2);
             var vInvHy2 = Vector128.Create(invHy2);
             var vNegHalf = Vector128.Create(-0.5f);
-            var acc = Vector128<float>.Zero;
+            var acc0 = Vector128<float>.Zero;
+            var acc1 = Vector128<float>.Zero;
+
+            for (; s <= numSamples - 8; s += 8)
+            {
+                var dx0 = vGX - Vector128.Load(pXSamples + s);
+                var dy0 = vGY - Vector128.Load(pYSamples + s);
+                var q0 = AdvSimd.FusedMultiplyAdd(Vector128.Multiply(dy0, dy0) * vInvHy2, dx0 * dx0, vInvHx2);
+                acc0 = Vector128.Add(acc0, FastExpAdvSimd(q0 * vNegHalf));
+
+                var dx1 = vGX - Vector128.Load(pXSamples + s + 4);
+                var dy1 = vGY - Vector128.Load(pYSamples + s + 4);
+                var q1 = AdvSimd.FusedMultiplyAdd(Vector128.Multiply(dy1, dy1) * vInvHy2, dx1 * dx1, vInvHx2);
+                acc1 = Vector128.Add(acc1, FastExpAdvSimd(q1 * vNegHalf));
+            }
 
             for (; s <= numSamples - 4; s += 4)
             {
                 var dx = vGX - Vector128.Load(pXSamples + s);
                 var dy = vGY - Vector128.Load(pYSamples + s);
-                var q = dx * dx * vInvHx2 + dy * dy * vInvHy2;
-                acc += FastExpAdvSimd(q * vNegHalf);
+                var q = AdvSimd.FusedMultiplyAdd(Vector128.Multiply(dy, dy) * vInvHy2, dx * dx, vInvHx2);
+                acc0 = Vector128.Add(acc0, FastExpAdvSimd(q * vNegHalf));
             }
 
-            sum += Vector128.Sum(acc);
+            sum += Vector128.Sum(Vector128.Add(acc0, acc1));
         }
 
         for (; s < numSamples; s++)
