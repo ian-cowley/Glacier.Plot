@@ -2,7 +2,7 @@
 
 ## 1. Figures, Axes, Versioning & Rendering (`Figure`)
 
-`Figure` (`Glacier.Plot.Figures`) manages axes, themes, legends, monotonic dirty tracking (`Version`), interactive viewport state, and plottables, rendering directly into `Glacier.Graphics 2.0.0` targets (`CpuGraphicsCanvas`, `LinearFramebuffer`, `TileComputePlotCanvas`, and `SvgGraphicsCanvas`):
+`Figure` (`Glacier.Plot.Figures`) manages axes, themes, legends, monotonic dirty tracking (`Version`), interactive viewport state, and plottables, rendering directly into `Glacier.Graphics 2.1.0` targets (`CpuGraphicsCanvas`, `LinearFramebuffer`, `TileComputePlotCanvas`, and `SvgGraphicsCanvas`):
 
 ```csharp
 using Glacier.Plot.Core;

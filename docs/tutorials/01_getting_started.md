@@ -59,6 +59,6 @@ fig.SaveSvg("signal.svg", width: 1280, height: 720);
 
 ## Step 4: Next Stops
 
-- Continue to [Tutorial 02: Glacier.Plot v2.0.0 Deep Dive](02_v2_deep_dive.md) for `Figure.Version`, zero-alloc `SignalPlot.UpdateData`, SVG/WebP/JPEG round-trips, OHLC/3D/contour charts, and GPU decimation.
+- Continue to [Tutorial 02: Glacier.Plot v2.1.0 Deep Dive](02_v2_deep_dive.md) for `Figure.Version`, zero-alloc `SignalPlot.UpdateData`, SVG/WebP/JPEG round-trips, OHLC/3D/contour charts, and GPU decimation.
 - Read [`docs/manual.md`](../manual.md) for `HeatmapPlot`, `StreamingLinePlot`, `GpuPlotAccelerator`, and `Chart.FromDataFrame`.
 - Read [`docs/architecture.md`](../architecture.md) for CUDA stream pooling and SIMD bucket decimation details.
