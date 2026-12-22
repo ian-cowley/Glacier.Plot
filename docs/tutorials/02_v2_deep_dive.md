@@ -1,6 +1,6 @@
-# Tutorial 02: Glacier.Plot v2.0.0 Deep Dive
+# Tutorial 02: Glacier.Plot v2.1.0 Deep Dive
 
-`Glacier.Plot` `2.0.0` runs on pure managed `Glacier.Graphics 2.0.0` with zero native C++ UI dependencies: no SkiaSharp, no surprise missing `.so` on a headless build box, and no heap churn during 60/120 FPS signal updates. This guide covers monotonic `Figure.Version` tracking, zero-allocation `SignalPlot.UpdateData`, lossless WebP/JPEG/SVG exports, OHLC/3D/contour charts, and multi-backend GPU decimation.
+`Glacier.Plot` `2.1.0` runs on pure managed `Glacier.Graphics 2.1.0` with zero native C++ UI dependencies: no SkiaSharp, no surprise missing `.so` on a headless build box, and no heap churn during 60/120 FPS signal updates. This guide covers monotonic `Figure.Version` tracking, zero-allocation `SignalPlot.UpdateData`, lossless WebP/JPEG/SVG exports, OHLC/3D/contour charts, and multi-backend GPU decimation.
 
 ## 1. Monotonic `Figure.Version` and Zero-Alloc `SignalPlot.UpdateData`
 
